@@ -1,0 +1,12 @@
+{
+  "name": "Gravity Contractors CRM",
+  "short_name": "Gravity CRM",
+  "start_url": "/#/dashboard",
+  "scope": "/",
+  "display": "standalone",
+  "background_color": "#1e3756",
+  "theme_color": "#1e3756",
+  "icons": [
+    { "src": "/logo.png", "sizes": "225x225", "type": "image/png", "purpose": "any" }
+  ]
+}

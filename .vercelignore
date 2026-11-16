@@ -1,0 +1,14 @@
+# Never upload local data (it contains logins) or development-only files
+data
+tests
+tools
+node_modules
+.wrangler
+worker.js
+wrangler.toml
+server.js
+seed.js
+start-crm.vbs
+*.md
+.env*
+.vercel

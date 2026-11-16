@@ -1,0 +1,22 @@
+# Cloudflare settings for the online CRM.  Deploy with:  npm run deploy
+name = "gravity-crm"
+main = "worker.js"
+compatibility_date = "2025-06-01"
+compatibility_flags = ["nodejs_compat"]
+
+# Web pages, styles, logo — served from /public. The worker runs first so every page gets the security headers.
+[assets]
+directory = "./public"
+binding = "ASSETS"
+run_worker_first = true
+
+# The database (Cloudflare D1, created in eastern North America).
+[[d1_databases]]
+binding = "DB"
+database_name = "gravity-crm"
+database_id = "e069711d-7d95-4a6d-b1f9-a37ad765e06f"
+
+[vars]
+# Online mode: the first admin account can only be created with the SETUP_CODE secret
+# (set it with:  npx wrangler secret put SETUP_CODE).
+PRODUCTION = "1"
