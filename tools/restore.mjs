@@ -16,9 +16,8 @@ const backup = JSON.parse(readFileSync(file, 'utf8'));
 if (backup.app !== 'gravity-contractors-crm' || !backup.tables) { console.error('That is not a Gravity CRM backup file.'); process.exit(1); }
 
 const lit = v => v === null || v === undefined ? 'NULL' : typeof v === 'number' ? String(v) : `'${String(v).replace(/'/g, "''")}'`;
-const statements = [...SCHEMA];
-for (const t of [...BACKUP_TABLES].reverse()) statements.push(`DELETE FROM ${t}`);
-statements.push('DELETE FROM sessions');
+// rebuild the tables fresh (so a backup from an older version loads into the current structure), then load the rows
+const statements = ['DROP TABLE IF EXISTS sessions', 'DROP TABLE IF EXISTS login_failures', ...[...BACKUP_TABLES].reverse().map(t => `DROP TABLE IF EXISTS ${t}`), ...SCHEMA];
 for (const t of BACKUP_TABLES) for (const row of backup.tables[t] || []) {
   const cols = Object.keys(row);
   statements.push(`INSERT INTO ${t} (${cols.join(',')}) VALUES (${cols.map(c => lit(row[c])).join(',')})`);

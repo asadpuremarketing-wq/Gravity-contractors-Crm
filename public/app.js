@@ -16,7 +16,12 @@ function parseLocal(s) { if (!s) return null; const [d, t = '00:00'] = String(s)
 function fmtTime(s) { const d = parseLocal(s); if (!d) return ''; let h = d.getHours(); const ap = h >= 12 ? 'PM' : 'AM'; h = h % 12 || 12; return `${h}:${pad(d.getMinutes())} ${ap}`; }
 function fmtDate(s) { const d = parseLocal(s); return d ? `${MONTHS[d.getMonth()]} ${d.getDate()}, ${d.getFullYear()}` : '—'; }
 function fmtDateTime(s) { return s ? `${fmtDate(s)} · ${fmtTime(s)}` : '—'; }
-const mapsUrl = (...parts) => 'https://www.google.com/maps/dir/?api=1&destination=' + encodeURIComponent(parts.filter(Boolean).join(', '));
+// Google Maps directions to an address (opens the Maps app on phones). Province defaults to Ontario.
+const mapsUrl = (address, city, postal) => 'https://www.google.com/maps/dir/?api=1&travelmode=driving&destination=' + encodeURIComponent([address, city, postal, 'ON'].filter(Boolean).join(', '));
+const fullAddress = (address, city, postal) => [address, [city, postal].filter(Boolean).join(' ')].filter(Boolean).join(', ');
+// Canadian postal codes: "n2l3g1" -> "N2L 3G1"
+const formatPostal = v => { const c = String(v || '').toUpperCase().replace(/\s+/g, ''); return /^[A-Z]\d[A-Z]\d[A-Z]\d$/.test(c) ? c.slice(0, 3) + ' ' + c.slice(3) : String(v || '').toUpperCase().trim(); };
+document.addEventListener('change', e => { if (['postal_code', 'client_postal'].includes(e.target.name)) e.target.value = formatPostal(e.target.value); });
 const cap = s => String(s || '').replace(/_/g, ' ').replace(/^\w/, c => c.toUpperCase());
 
 async function api(path, { method = 'GET', body } = {}) {
@@ -48,6 +53,7 @@ const ICONS = {
   invoices: I('<path d="M14 3H6a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V9z"/><path d="M14 3v6h6"/>'),
   quotes: I('<rect x="5" y="4" width="14" height="17" rx="2"/><path d="M9 4V3h6v1M9 11h6M9 15h4"/>'),
   link: I('<path d="M10 14a4.5 4.5 0 0 0 6.4 0l3-3a4.5 4.5 0 0 0-6.4-6.4l-1 1"/><path d="M14 10a4.5 4.5 0 0 0-6.4 0l-3 3a4.5 4.5 0 0 0 6.4 6.4l1-1"/>'),
+  mail: I('<rect x="3" y="5" width="18" height="14" rx="2"/><path d="M3.5 6.5l8.5 6.5 8.5-6.5"/>'),
   expenses: I('<path d="M5 3h14v18l-3-2-2 2-2-2-2 2-2-2-3 2z"/><path d="M9 8h6M9 12h6M9 16h4"/>'),
   marketing: I('<path d="M3 11v2a1 1 0 0 0 1 1h3l6 4V6L7 10H4a1 1 0 0 0-1 1z"/><path d="M17 9a4 4 0 0 1 0 6M19.5 6.5a8 8 0 0 1 0 11"/>'),
   reports: I('<path d="M5 20V10M12 20V4M19 20v-7"/>'),
@@ -183,6 +189,7 @@ function fieldHTML(f, v) {
   const req = f.required ? 'required' : '';
   const label = `<label for="f_${f.name}">${esc(f.label)}${f.required ? ' <span class="req">*</span>' : ''}</label>`;
   let input;
+  if (f.type === 'checkbox') return `<div class="field ${f.full ? 'full' : ''}"><label class="check"><input type="checkbox" id="f_${f.name}" name="${f.name}" ${(v ?? f.default) ? 'checked' : ''}> ${esc(f.label)}</label>${f.extra || ''}</div>`;
   if (f.type === 'select') input = `<select class="input" id="f_${f.name}" name="${f.name}" ${req}>${opts(f.options || [], v ?? f.default, f.blank)}</select>`;
   else if (f.type === 'textarea') input = `<textarea class="input" id="f_${f.name}" name="${f.name}" ${req} placeholder="${esc(f.placeholder || '')}">${esc(v)}</textarea>`;
   else input = `<input class="input" id="f_${f.name}" name="${f.name}" type="${f.type || 'text'}" ${f.step ? `step="${f.step}"` : ''} ${f.type === 'number' ? 'inputmode="decimal"' : ''} value="${esc(v ?? f.default ?? '')}" ${req} placeholder="${esc(f.placeholder || '')}">`;
@@ -202,6 +209,7 @@ function formModal({ title, fields, values = {}, submitLabel = 'Save', onSubmit,
     for (const f of fields) {
       let v = form.elements[f.name]?.value ?? '';
       if (f.type === 'number') v = v === '' ? null : Number(v);
+      if (f.type === 'checkbox') v = !!form.elements[f.name]?.checked;
       data[f.name] = v;
     }
     const btn = $('[data-submit]', m.el); btn.disabled = true;
@@ -236,7 +244,7 @@ const settingsList = k => state.lookups?.settings?.[k] || [];
 const customerFields = () => [
   { name: 'name', label: 'Full name', required: true, full: true },
   { name: 'phone', label: 'Phone', type: 'tel' }, { name: 'email', label: 'Email', type: 'email' },
-  { name: 'address', label: 'Street address' }, { name: 'city', label: 'City' },
+  { name: 'address', label: 'Street address', full: true }, { name: 'city', label: 'City' }, { name: 'postal_code', label: 'Postal code', placeholder: 'e.g. N2L 3G1' },
   { name: 'source', label: 'How they found us', type: 'select', options: settingsList('lead_sources'), blank: '—' },
   { name: 'notes', label: 'Notes', type: 'textarea', full: true }
 ];
@@ -259,7 +267,7 @@ async function jobForm(values = {}, after) {
     { name: 'customer_id', label: 'Customer', type: 'select', required: true, full: true, blank: 'Select a customer…', options: custs.map(c => [c.id, c.name + (c.city ? ` — ${c.city}` : '')]), extra: `<div style="margin-top:6px"><a href="#" data-newcust>+ Add a new customer</a></div>` },
     { name: 'service', label: 'Service', type: 'select', options: settingsList('services'), blank: '—' },
     { name: 'scheduled_at', label: 'Date & time', type: 'datetime-local', required: true },
-    { name: 'address', label: 'Job address' }, { name: 'city', label: 'City' },
+    { name: 'address', label: 'Job address', full: true }, { name: 'city', label: 'City' }, { name: 'postal_code', label: 'Postal code', placeholder: 'e.g. N2L 3G1' },
     { name: 'quoted_price', label: 'Quoted price ($)', type: 'number', step: '0.01' },
     { name: 'duration_min', label: 'Est. duration (minutes)', type: 'number', default: 120 },
     { name: 'status', label: 'Status', type: 'select', options: Object.entries(JOB_STATUS).map(([k, v]) => [k, v[0]]), default: 'booked' },
@@ -273,7 +281,7 @@ async function jobForm(values = {}, after) {
       const sel = form.elements.customer_id;
       sel.onchange = () => {
         const c = state.lookups.customers.find(x => String(x.id) === sel.value);
-        if (c) { if (!form.elements.address.value) form.elements.address.value = c.address || ''; if (!form.elements.city.value) form.elements.city.value = c.city || ''; }
+        if (c) { if (!form.elements.address.value) form.elements.address.value = c.address || ''; if (!form.elements.city.value) form.elements.city.value = c.city || ''; if (!form.elements.postal_code.value) form.elements.postal_code.value = c.postal_code || ''; }
       };
       $('[data-newcust]', form).onclick = e => {
         e.preventDefault();
@@ -343,12 +351,12 @@ PAGES.dashboard = async (main) => {
       <div class="actions"><button class="btn" id="d-lead">${ICONS.plus} New lead</button><button class="btn" id="d-quote">${ICONS.plus} New quote</button><button class="btn primary" id="d-job">${ICONS.plus} Book job</button></div></div>
     ${t.overdueJobs ? `<a class="alert" href="#/jobs?view=past&status=booked">${ICONS.bell}<span><b>${t.overdueJobs} past job${t.overdueJobs === 1 ? ' is' : 's are'} still marked booked.</b> Mark ${t.overdueJobs === 1 ? 'it' : 'them'} completed or cancelled so revenue stays accurate.</span></a>` : ''}
     ${nj ? `<div class="next-job"><div><div class="tag">${nj.status === 'in_progress' ? 'In progress now' : nj.scheduled_at < `${todayStr()}T${pad(new Date().getHours())}:${pad(new Date().getMinutes())}` ? 'Still open from earlier today' : 'Next job'}</div><div class="when">${nj.scheduled_at.slice(0, 10) === todayStr() ? 'Today' : esc(fmtDate(nj.scheduled_at))} at ${esc(fmtTime(nj.scheduled_at))}</div>
-      <div class="what">${esc(nj.customer_name)}${nj.service ? ` — ${esc(nj.service)}` : ''}</div><div class="where">${esc([nj.address, nj.city].filter(Boolean).join(', ') || 'No address on file')}</div></div>
-      <div class="actions"><a class="btn primary lg" target="_blank" rel="noopener" href="${mapsUrl(nj.address, nj.city, 'ON')}">Get Directions</a><a class="btn lg" href="#/jobs/${nj.id}">View Job</a></div></div>`
+      <div class="what">${esc(nj.customer_name)}${nj.service ? ` — ${esc(nj.service)}` : ''}</div><div class="where">${esc(fullAddress(nj.address, nj.city, nj.postal_code) || 'No address on file')}</div></div>
+      <div class="actions"><a class="btn primary lg" target="_blank" rel="noopener" href="${mapsUrl(nj.address, nj.city, nj.postal_code)}">Get Directions</a><a class="btn lg" href="#/jobs/${nj.id}">View Job</a></div></div>`
       : `<div class="next-job"><div><div class="tag">Next job</div><div class="what">No upcoming jobs</div><div class="where">Book a job and it will show up here.</div></div></div>`}
 
     <div class="section-label">Today's jobs</div>
-    <div class="card list-rows">${d.todaysJobs.length ? d.todaysJobs.map(j => `<a class="row" href="#/jobs/${j.id}"><span class="t">${esc(fmtTime(j.scheduled_at))}</span><span class="n">${esc(j.customer_name)}</span><span class="m">${esc(j.service || '')}</span><span class="m">${esc(j.city || '')}</span>${j.status !== 'booked' ? badge(JOB_STATUS, j.status) : ''}<span class="r">${money(j.final_price ?? j.quoted_price)}</span></a>`).join('') : `<div class="empty">No jobs scheduled today.</div>`}</div>
+    <div class="card list-rows">${d.todaysJobs.length ? d.todaysJobs.map(j => `<div class="row"><a class="row-main" href="#/jobs/${j.id}"><span class="t">${esc(fmtTime(j.scheduled_at))}</span><span class="n">${esc(j.customer_name)}</span><span class="m">${esc(j.service || '')}</span><span class="m">${esc(j.city || '')}</span>${j.status !== 'booked' ? badge(JOB_STATUS, j.status) : ''}<span class="r">${money(j.final_price ?? j.quoted_price)}</span></a>${j.address ? `<a class="btn sm" target="_blank" rel="noopener" href="${mapsUrl(j.address, j.city, j.postal_code)}" title="Directions in Google Maps">${ICONS.map} Directions</a>` : ''}</div>`).join('') : `<div class="empty">No jobs scheduled today.</div>`}</div>
 
     <div class="grid g4" style="margin-top:20px">
       ${stat('customers', t.customers, 'Total customers', { href: '#/customers' })}
@@ -401,7 +409,7 @@ PAGES.customers = async (main, id) => {
     rows = await api('/customers?q=' + encodeURIComponent($('#cq').value));
     $('#ccount').textContent = `${rows.length} customer${rows.length === 1 ? '' : 's'}`;
     $('#clist').innerHTML = rows.length ? `<table class="t"><thead><tr><th>Name</th><th>Phone</th><th>Email</th><th>Address</th><th class="r">Jobs</th><th class="r">Lifetime value</th><th>Last job</th></tr></thead><tbody>
-      ${rows.map(c => `<tr class="click" data-href="#/customers/${c.id}"><td><b>${esc(c.name)}</b></td><td>${esc(c.phone || '')}</td><td>${esc(c.email || '')}</td><td>${esc([c.address, c.city].filter(Boolean).join(', '))}</td><td class="r">${c.job_count}</td><td class="r">${money(c.lifetime_value)}</td><td>${c.last_job ? esc(fmtDate(c.last_job)) : '<span class="s">—</span>'}</td></tr>`).join('')}</tbody></table>`
+      ${rows.map(c => `<tr class="click" data-href="#/customers/${c.id}"><td><b>${esc(c.name)}</b></td><td>${esc(c.phone || '')}</td><td>${esc(c.email || '')}</td><td>${esc(fullAddress(c.address, c.city, c.postal_code))}</td><td class="r">${c.job_count}</td><td class="r">${money(c.lifetime_value)}</td><td>${c.last_job ? esc(fmtDate(c.last_job)) : '<span class="s">—</span>'}</td></tr>`).join('')}</tbody></table>`
       : `<div class="empty">No customers found.</div>`;
   };
   let tmr; $('#cq').oninput = () => { clearTimeout(tmr); tmr = setTimeout(load, 200); };
@@ -420,7 +428,7 @@ async function customerDetail(main, id) {
       <div class="card pad"><h3>Contact</h3><dl class="kv">
         <dt>Phone</dt><dd>${c.phone ? `<a href="tel:${esc(c.phone)}">${esc(c.phone)}</a>` : '—'}</dd>
         <dt>Email</dt><dd>${c.email ? `<a href="mailto:${esc(c.email)}">${esc(c.email)}</a>` : '—'}</dd>
-        <dt>Address</dt><dd>${esc([c.address, c.city].filter(Boolean).join(', ') || '—')}${c.address ? `<br><a target="_blank" rel="noopener" href="${mapsUrl(c.address, c.city, 'ON')}">Get directions</a>` : ''}</dd>
+        <dt>Address</dt><dd>${esc(fullAddress(c.address, c.city, c.postal_code) || '—')}${c.address ? `<br><a target="_blank" rel="noopener" href="${mapsUrl(c.address, c.city, c.postal_code)}">Get directions</a>` : ''}</dd>
         <dt>Source</dt><dd>${esc(c.source || '—')}</dd>
         <dt>Total paid</dt><dd>${money(paid)}</dd>
         <dt>Balance owing</dt><dd class="${owing > 0 ? 'due' : ''}">${money(owing)}</dd>
@@ -433,9 +441,9 @@ async function customerDetail(main, id) {
       </div></div>`;
   $('#cedit').onclick = () => customerForm(c, () => route());
   $('#cdel').onclick = async () => { if (await confirmBox(`Delete ${c.name}? Their jobs and invoices will also be deleted.`)) { await api(`/customers/${id}`, { method: 'DELETE' }); await loadLookups(); toast('Customer deleted'); go('#/customers'); } };
-  $('#cjob').onclick = () => jobForm({ customer_id: c.id, address: c.address, city: c.city, scheduled_at: `${todayStr()}T09:00` }, jid => go(`#/jobs/${jid}`));
+  $('#cjob').onclick = () => jobForm({ customer_id: c.id, address: c.address, city: c.city, postal_code: c.postal_code, scheduled_at: `${todayStr()}T09:00` }, jid => go(`#/jobs/${jid}`));
   $('#cinv').onclick = () => invoiceEditor({ customer_id: c.id }, iid => go(`#/invoices/${iid}`));
-  $('#cquote').onclick = () => quoteEditor({ customer_id: c.id, client_name: c.name, client_email: c.email, client_phone: c.phone, client_address: c.address, client_city: c.city }, qid => go(`#/quotes/${qid}`));
+  $('#cquote').onclick = () => quoteEditor({ customer_id: c.id, client_name: c.name, client_email: c.email, client_phone: c.phone, client_address: c.address, client_city: c.city, client_postal: c.postal_code }, qid => go(`#/quotes/${qid}`));
 }
 
 // ---------- leads ----------
@@ -446,7 +454,7 @@ function leadForm(values = {}, after) {
     fields: [
       { name: 'name', label: 'Name', required: true, full: true },
       { name: 'phone', label: 'Phone', type: 'tel' }, { name: 'email', label: 'Email', type: 'email' },
-      { name: 'address', label: 'Address' }, { name: 'city', label: 'City' },
+      { name: 'address', label: 'Address', full: true }, { name: 'city', label: 'City' }, { name: 'postal_code', label: 'Postal code', placeholder: 'e.g. N2L 3G1' },
       { name: 'service', label: 'Service wanted', type: 'select', options: settingsList('services'), blank: '—' },
       { name: 'estimate', label: 'Estimate ($)', type: 'number', step: '0.01' },
       { name: 'source', label: 'Source', type: 'select', options: settingsList('lead_sources'), blank: '—' },
@@ -489,7 +497,7 @@ PAGES.leads = async (main, _id, params) => {
     $$('#ltabs .pill').forEach(b => b.onclick = () => { due = !!b.dataset.due; status = b.dataset.s || ''; load(); });
     const rows = all.filter(l => due ? isDue(l) : (!status || l.status === status));
     $('#llist').innerHTML = rows.length ? `<table class="t"><thead><tr><th>Name</th><th>Contact</th><th>Service / source</th><th class="r">Estimate</th><th>Follow up</th><th>Status</th><th></th></tr></thead><tbody>
-      ${rows.map(l => `<tr data-id="${l.id}"><td><b>${esc(l.name)}</b><div class="s">${esc(l.city || '')} · added ${esc(fmtDate(l.created_at))}</div></td>
+      ${rows.map(l => `<tr data-id="${l.id}"><td><b>${esc(l.name)}</b><div class="s">${esc([l.city, l.postal_code].filter(Boolean).join(' '))} · added ${esc(fmtDate(l.created_at))}</div></td>
         <td>${esc(l.phone || '')}<div class="s">${esc(l.email || '')}</div></td><td>${esc(l.service || '—')}<div class="s">${esc([l.source, l.campaign_name].filter(Boolean).join(' · '))}</div></td><td class="r">${l.estimate != null ? money(l.estimate) : ''}</td>
         <td class="${isDue(l) ? 'due' : ''}">${l.follow_up_date ? esc(fmtDate(l.follow_up_date)) : ''}</td>
         <td><select class="input" data-status style="width:auto;padding:5px 8px">${opts(Object.entries(LEAD_STATUS).map(([k, v]) => [k, v[0]]), l.status)}</select></td>
@@ -501,7 +509,7 @@ PAGES.leads = async (main, _id, params) => {
       $('[data-edit]', tr).onclick = () => leadForm(l, load);
       $('[data-del]', tr).onclick = async () => { if (await confirmBox(`Delete lead ${l.name}?`)) { await api(`/leads/${l.id}`, { method: 'DELETE' }); load(); } };
       const cv = $('[data-convert]', tr); if (cv) cv.onclick = () => convertLead(l);
-      const qb = $('[data-quote]', tr); if (qb) qb.onclick = () => quoteEditor({ lead_id: l.id, client_name: l.name, client_email: l.email, client_phone: l.phone, client_address: l.address, client_city: l.city, title: l.service }, qid => go(`#/quotes/${qid}`));
+      const qb = $('[data-quote]', tr); if (qb) qb.onclick = () => quoteEditor({ lead_id: l.id, client_name: l.name, client_email: l.email, client_phone: l.phone, client_address: l.address, client_city: l.city, client_postal: l.postal_code, title: l.service }, qid => go(`#/quotes/${qid}`));
     });
   };
   let tmr; $('#lq').oninput = () => { clearTimeout(tmr); tmr = setTimeout(load, 200); };
@@ -530,7 +538,7 @@ PAGES.jobs = async (main, id, params) => {
     const sum = rows.reduce((s, j) => s + Number(j.final_price ?? j.quoted_price ?? 0), 0);
     $('#jsub').textContent = `${rows.length} job${rows.length === 1 ? '' : 's'} · ${money(sum)}`;
     $('#jlist').innerHTML = rows.length ? `<table class="t"><thead><tr><th>When</th><th>Customer</th><th>Service</th><th>Location</th><th>Status</th><th class="r">Quoted</th><th class="r">Final</th><th>Invoice</th></tr></thead><tbody>
-      ${rows.map(j => `<tr class="click" data-href="#/jobs/${j.id}"><td><b>${esc(fmtDate(j.scheduled_at))}</b><div class="s">${esc(fmtTime(j.scheduled_at))}</div></td><td>${esc(j.customer_name)}<div class="s">${esc(j.customer_phone || '')}</div></td><td>${esc(j.service || '')}</td><td>${esc(j.city || '')}</td><td>${badge(JOB_STATUS, j.status)}</td><td class="r">${money(j.quoted_price)}</td><td class="r">${j.final_price != null ? money(j.final_price) : '—'}</td><td>${j.invoice_id ? `<a href="#/invoices/${j.invoice_id}">View</a>` : '<span class="s">—</span>'}</td></tr>`).join('')}</tbody></table>`
+      ${rows.map(j => `<tr class="click" data-href="#/jobs/${j.id}"><td><b>${esc(fmtDate(j.scheduled_at))}</b><div class="s">${esc(fmtTime(j.scheduled_at))}</div></td><td>${esc(j.customer_name)}<div class="s">${esc(j.customer_phone || '')}</div></td><td>${esc(j.service || '')}</td><td>${esc(j.city || '')}${j.postal_code ? `<div class="s">${esc(j.postal_code)}</div>` : ''}${j.address ? `<div style="margin-top:4px"><a class="btn sm" target="_blank" rel="noopener" href="${mapsUrl(j.address, j.city, j.postal_code)}">${ICONS.map} Directions</a></div>` : ''}</td><td>${badge(JOB_STATUS, j.status)}</td><td class="r">${money(j.quoted_price)}</td><td class="r">${j.final_price != null ? money(j.final_price) : '—'}</td><td>${j.invoice_id ? `<a href="#/invoices/${j.invoice_id}">View</a>` : '<span class="s">—</span>'}</td></tr>`).join('')}</tbody></table>`
       : `<div class="empty">No jobs found.</div>`;
   };
   let tmr; $('#jq').oninput = () => { clearTimeout(tmr); tmr = setTimeout(load, 200); };
@@ -556,14 +564,14 @@ async function jobDetail(main, id) {
       <div class="card pad"><h3>Job details</h3><dl class="kv">
         <dt>Customer</dt><dd><a href="#/customers/${c.id}">${esc(c.name)}</a></dd>
         <dt>Phone</dt><dd>${c.phone ? `<a href="tel:${esc(c.phone)}">${esc(c.phone)}</a>` : '—'}</dd>
-        <dt>Address</dt><dd>${esc([j.address, j.city].filter(Boolean).join(', ') || '—')}</dd>
+        <dt>Address</dt><dd>${esc(fullAddress(j.address, j.city, j.postal_code) || '—')}</dd>
         <dt>Duration</dt><dd>${j.duration_min ? `${Math.floor(j.duration_min / 60)}h ${j.duration_min % 60 ? (j.duration_min % 60) + 'm' : ''}` : '—'}</dd>
         <dt>Crew</dt><dd>${esc(j.crew || '—')}</dd>
         <dt>Quoted</dt><dd>${money(j.quoted_price)}</dd>
         <dt>Final price</dt><dd>${j.final_price != null ? money(j.final_price) : '—'}</dd>
         ${j.completed_at ? `<dt>Completed</dt><dd>${esc(fmtDateTime(j.completed_at))}</dd>` : ''}
         <dt>Notes</dt><dd style="white-space:pre-wrap">${esc(j.notes || '—')}</dd></dl>
-        <div class="actions" style="margin-top:20px"><a class="btn primary" target="_blank" rel="noopener" href="${mapsUrl(j.address, j.city, 'ON')}">${ICONS.map} Get directions</a><button class="btn" id="jedit">Edit</button><button class="btn danger" id="jdel">Delete</button></div></div>
+        <div class="actions" style="margin-top:20px"><a class="btn primary" target="_blank" rel="noopener" href="${mapsUrl(j.address, j.city, j.postal_code)}">${ICONS.map} Get directions</a><button class="btn" id="jedit">Edit</button><button class="btn danger" id="jdel">Delete</button></div></div>
       <div style="display:flex;flex-direction:column;gap:20px">
         <div class="card pad"><h3>Invoice</h3>${j.invoice ? `<p style="margin:0 0 12px">Invoice <b>${esc(j.invoice.number)}</b> has been created for this job.</p><a class="btn primary" href="#/invoices/${j.invoice.id}">Open invoice</a>`
           : `<p style="margin:0 0 12px;color:var(--muted)">No invoice yet. Create one from this job — line item and price are filled in for you.</p><button class="btn primary" id="jinv">Create invoice</button>`}</div>
@@ -601,8 +609,10 @@ PAGES.calendar = async (main, _id, params) => {
       const k = ymd(d), list = byDay[k] || [];
       return `<div class="cal-day ${d.getMonth() !== m - 1 ? 'other' : ''} ${k === today ? 'today' : ''} ${list.length ? '' : 'emptyday'}"><div class="top"><span class="dn">${d.getDate()}<span class="dw">${['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'][d.getDay()]}, ${MONTHS[d.getMonth()]} ${d.getDate()}</span></span><button class="add" data-day="${k}" title="Book a job on ${esc(fmtDate(k))}">+</button></div>
         ${list.map(e => `<a class="ev ${e.status}" href="#/jobs/${e.id}" title="${esc(`${fmtTime(e.scheduled_at)} ${e.customer_name} — ${e.service || ''}\n${[e.address, e.city].filter(Boolean).join(', ')}`)}"><div class="l1">${esc(fmtTime(e.scheduled_at))} ${esc(e.customer_name)}</div>${e.city ? `<div class="l2">${esc(e.city)}</div>` : ''}</a>`).join('')}</div>`;
-    }).join('')}</div></div>`;
+    }).join('')}</div>
+    ${evs.some(e => Number(e.scheduled_at.slice(5, 7)) === m) ? '' : `<div class="cal-empty"><b>No jobs booked in ${MONTHS_LONG[m - 1]}.</b><span>Book one with the button below, or use ‹ › to look at other months.</span><button class="btn primary" data-calbook>${ICONS.plus} Book a job</button></div>`}</div>`;
   $$('[data-day]', main).forEach(b => b.onclick = () => jobForm({ scheduled_at: `${b.dataset.day}T09:00` }, () => route()));
+  $('[data-calbook]', main) && ($('[data-calbook]', main).onclick = () => jobForm({ scheduled_at: `${todayStr()}T09:00` }, () => route()));
   $('#caladd').onclick = () => jobForm({ scheduled_at: `${todayStr()}T09:00` }, () => route());
 };
 
@@ -683,15 +693,14 @@ async function invoiceDetail(main, id) {
   const inv = await api(`/invoices/${id}`);
   const s = state.lookups.settings;
   const balance = inv.total - inv.amount_paid;
-  const mail = `mailto:${encodeURIComponent(inv.customer_email || '')}?subject=${encodeURIComponent(`Invoice ${inv.number} from ${s.company_name}`)}&body=${encodeURIComponent(`Hi ${inv.customer_name.split(' ')[0]},\n\nPlease find your invoice ${inv.number} for ${money(inv.total)}${inv.due_date ? `, due ${fmtDate(inv.due_date)}` : ''}.\n\n${inv.items.map(i => `• ${i.description} — ${money(i.qty * i.unit_price)}`).join('\n')}\n\nSubtotal: ${money(inv.subtotal)}\nHST: ${money(inv.tax)}\nTotal: ${money(inv.total)}\nBalance due: ${money(balance)}\n\nThank you for your business!\n${s.company_name}${s.company_phone ? '\n' + s.company_phone : ''}`)}`;
   main.innerHTML = `<a class="back no-print" href="#/invoices">${ICONS.back.replace('<svg', '<svg width="16" height="16"')} Invoices</a>
     <div class="page-head no-print"><div><h1>Invoice ${esc(inv.number)}</h1><div class="sub">${badge(INV_STATUS, inv.display_status)}</div></div>
-      <div class="actions">${inv.status === 'draft' ? `<button class="btn" id="isent">Mark as sent</button>` : ''}<a class="btn" href="${mail}">Email</a><button class="btn" data-print>${ICONS.print} Print / PDF</button>
+      <div class="actions">${inv.status === 'draft' ? `<button class="btn" id="isent">Mark as sent</button>` : ''}<a class="btn" href="/api/invoices/${inv.id}/pdf">${ICONS.download} Download PDF</a><button class="btn" data-print>${ICONS.print} Print</button>${inv.status !== 'void' ? `<button class="btn navy" id="iemail">${ICONS.mail} Email to client</button>` : ''}
       ${inv.status !== 'void' && balance > 0.004 ? `<button class="btn primary" id="ipay">${ICONS.dollar} Record payment</button>` : ''}</div></div>
     <div class="detail-grid" style="grid-template-columns:minmax(0,1fr) minmax(0,320px)">
       ${docHTML({
         kind: 'Invoice', number: inv.number, company: s,
-        client: { name: inv.customer_name, address: inv.customer_address, city: inv.customer_city, phone: inv.customer_phone, email: inv.customer_email }, clientLabel: 'Bill to',
+        client: { name: inv.customer_name, address: inv.customer_address, city: [inv.customer_city, inv.customer_postal].filter(Boolean).join(' '), phone: inv.customer_phone, email: inv.customer_email }, clientLabel: 'Bill to',
         dates: [['Invoice date', fmtDate(inv.issue_date)], ...(inv.due_date ? [['Due date', fmtDate(inv.due_date)]] : [])],
         items: inv.items, tax_rate: inv.tax_rate, subtotal: inv.subtotal, tax: inv.tax, total: inv.total,
         after: [['Paid', money(inv.amount_paid)], ['Balance due', money(balance), true]],
@@ -699,11 +708,17 @@ async function invoiceDetail(main, id) {
       })}
       <div class="no-print" style="display:flex;flex-direction:column;gap:20px">
         <div class="card"><div class="card-head"><h3>Payments</h3></div>${inv.payments.length ? `<div class="table-wrap"><table class="t"><tbody>${inv.payments.map(p => `<tr><td>${esc(fmtDate(p.date))}<div class="s">${esc(p.method || '')}</div></td><td class="r">${money(p.amount)}</td><td style="width:40px"><button class="btn sm ghost" data-delpay="${p.id}" title="Remove payment">&times;</button></td></tr>`).join('')}</tbody></table></div>` : `<div class="empty">No payments recorded.</div>`}</div>
+        ${emailHistoryCard(inv.emails)}
         <div class="card pad"><h3>Manage</h3><div class="actions" style="flex-direction:column;align-items:stretch">
           ${inv.job_id ? `<a class="btn" href="#/jobs/${inv.job_id}">View job</a>` : ''}<a class="btn" href="#/customers/${inv.customer_id}">View customer</a>
           <button class="btn" id="iedit">Edit invoice</button>${inv.status !== 'void' ? `<button class="btn" id="ivoid">Void invoice</button>` : ''}<button class="btn danger" id="idel">Delete invoice</button></div></div>
       </div></div>`;
   $('#isent') && ($('#isent').onclick = async () => { await api(`/invoices/${id}`, { method: 'PUT', body: { status: 'sent' } }); toast('Marked as sent'); route(); });
+  $('#iemail') && ($('#iemail').onclick = () => emailComposer({
+    path: `/invoices/${id}/email`, title: `Email invoice ${inv.number}`, to: inv.customer_email,
+    subject: `Invoice ${inv.number} from ${s.company_name}`,
+    message: `Hi ${(inv.customer_name || '').split(' ')[0]},\n\nThank you for your business. Your invoice ${inv.number} is attached${inv.due_date && balance > 0.004 ? `, with the balance due by ${fmtDate(inv.due_date)}` : ''}.\n\nPlease let us know if you have any questions.`
+  }));
   $('#ipay') && ($('#ipay').onclick = () => formModal({
     title: 'Record payment', submitLabel: 'Record payment',
     fields: [{ name: 'amount', label: 'Amount ($)', type: 'number', step: '0.01', required: true }, { name: 'date', label: 'Date received', type: 'date', required: true },
@@ -757,12 +772,50 @@ function quoteDoc(q, company) {
     : `<div class="doc-sign"><div><span></span>Client signature</div><div><span></span>Date</div></div>`;
   return docHTML({
     kind: 'Quote', number: q.number, company, title: q.title,
-    client: { name: q.client_name, address: q.client_address, city: q.client_city, phone: q.client_phone, email: q.client_email }, clientLabel: 'Prepared for',
+    client: { name: q.client_name, address: q.client_address, city: [q.client_city, q.client_postal].filter(Boolean).join(' '), phone: q.client_phone, email: q.client_email }, clientLabel: 'Prepared for',
     dates: [['Quote date', fmtDate(q.issue_date)], ...(q.valid_until ? [['Valid until', fmtDate(q.valid_until)]] : [])],
     items: q.items, tax_rate: q.tax_rate, subtotal: q.subtotal, tax: q.tax, total: q.total,
     after: deposit ? [[`Deposit to book (${q.deposit_percent}%)`, money(deposit), true]] : [],
     sections: [['Scope of work', q.scope]], terms: q.terms, tail: resp
   });
+}
+
+// ---------- emailing quotes & invoices ----------
+// The CRM sends a branded email with the PDF attached, from the account set in Settings → Email.
+async function emailComposer({ path, title, to, subject, message }) {
+  await loadLookups();
+  const s = state.lookups.settings;
+  if (!s.smtp_user || !s.smtp_pass_set) {
+    const m = modal({
+      title: 'Email isn’t set up yet',
+      body: `<p style="margin:0 0 12px">To send branded quotes and invoices with the PDF attached, the CRM needs to know which email account to send from. It takes about 3 minutes, once.</p>
+        <p style="margin:0;color:var(--muted)">${me.role === 'admin' ? 'Go to <b>Settings → Email</b> and follow the steps there.' : 'Ask an admin to set it up in Settings → Email.'} Until then you can use <b>Download PDF</b> and attach it to an email yourself.</p>`,
+      foot: `<button class="btn" data-close>Close</button>${me.role === 'admin' ? '<button class="btn primary" data-setup>Set up email</button>' : ''}`
+    });
+    $('[data-close]', m.el).onclick = m.close;
+    $('[data-setup]', m.el) && ($('[data-setup]', m.el).onclick = () => { m.close(); go('#/settings?email=1'); });
+    return;
+  }
+  formModal({
+    title, submitLabel: 'Send email', wide: true,
+    fields: [
+      { name: 'to', label: 'To', type: 'email', required: true, placeholder: 'client@example.com' },
+      { name: 'cc', label: 'CC (optional)', placeholder: 'Separate several with commas' },
+      { name: 'subject', label: 'Subject', required: true, full: true },
+      { name: 'message', label: 'Message (appears above the branded summary)', type: 'textarea', full: true },
+      { name: 'attach', label: 'Attach the PDF', type: 'checkbox', default: true, full: true,
+        extra: `<div class="s" style="color:var(--muted);margin-top:4px">Sent from ${esc(s.smtp_user)} as a branded email with your logo and a summary of the amounts${path.includes('/quotes/') ? ', plus a button for the client to view and accept the quote online' : ''}.</div>` }
+    ],
+    values: { to: to || '', subject, message, attach: true },
+    onSubmit: async d => {
+      const r = await api(path, { method: 'POST', body: d });
+      toast(`Emailed to ${r.to.join(', ')}`); route();
+    }
+  });
+}
+function emailHistoryCard(emails) {
+  if (!emails?.length) return '';
+  return `<div class="card"><div class="card-head"><h3>Emails sent</h3></div><div class="table-wrap"><table class="t"><tbody>${emails.map(e => `<tr><td>${esc(fmtDateTime(e.sent_at))}<div class="s">To ${esc(e.to_addr)}${e.cc_addr ? `, cc ${esc(e.cc_addr)}` : ''}${e.attached ? ' · PDF attached' : ''}${e.sent_by ? ` · by ${esc(e.sent_by)}` : ''}</div></td></tr>`).join('')}</tbody></table></div></div>`;
 }
 
 // ---------- quotes ----------
@@ -787,6 +840,7 @@ async function quoteEditor(values = {}, after) {
         ${fieldHTML({ name: 'client_phone', label: 'Client phone', type: 'tel' }, v.client_phone)}
         ${fieldHTML({ name: 'client_address', label: 'Property address' }, v.client_address)}
         ${fieldHTML({ name: 'client_city', label: 'City' }, v.client_city)}
+        ${fieldHTML({ name: 'client_postal', label: 'Postal code', placeholder: 'e.g. N2L 3G1' }, v.client_postal)}
         ${fieldHTML({ name: 'title', label: 'Project title', placeholder: 'e.g. Full roof replacement — 2-storey home' }, v.title)}
         ${fieldHTML({ name: 'issue_date', label: 'Quote date', type: 'date', required: true }, v.issue_date)}
         ${fieldHTML({ name: 'valid_until', label: 'Valid until', type: 'date' }, v.valid_until)}
@@ -818,6 +872,7 @@ async function quoteEditor(values = {}, after) {
     const src = t === 'c' ? L.customers.find(c => String(c.id) === idv) : t === 'l' ? L.leads.find(l => String(l.id) === idv) : null;
     if (!src) return;
     for (const k of ['name', 'email', 'phone', 'address', 'city']) F('client_' + k).value = src[k] || '';
+    F('client_postal').value = src.postal_code || '';
     if (t === 'l' && src.service && !F('title').value) F('title').value = src.service;
   };
   $('[data-cancel]', el).onclick = m.close;
@@ -825,7 +880,7 @@ async function quoteEditor(values = {}, after) {
   $('[data-save]', el).onclick = async () => {
     const [t, idv] = F('link').value.split(':');
     const body = { customer_id: t === 'c' ? Number(idv) : null, lead_id: t === 'l' ? Number(idv) : null, items: $$('tr', tb).map(tr => Object.fromEntries($$('input', tr).map(i => [i.dataset.k, i.value]))) };
-    for (const k of ['client_name', 'client_email', 'client_phone', 'client_address', 'client_city', 'title', 'issue_date', 'valid_until', 'scope', 'terms']) body[k] = F(k).value;
+    for (const k of ['client_name', 'client_email', 'client_phone', 'client_address', 'client_city', 'client_postal', 'title', 'issue_date', 'valid_until', 'scope', 'terms']) body[k] = F(k).value;
     body.tax_rate = Number(F('tax_rate').value) || 0; body.deposit_percent = Number(F('deposit_percent').value) || 0;
     try {
       if (!body.client_name.trim()) throw new Error('Enter the client’s name');
@@ -870,7 +925,7 @@ async function quoteDetail(main, id) {
   const st = q.display_status;
   main.innerHTML = `<a class="back no-print" href="#/quotes">${ICONS.back.replace('<svg', '<svg width="16" height="16"')} Quotes</a>
     <div class="page-head no-print"><div><h1>Quote ${esc(q.number)}</h1><div class="sub">${badge(QUOTE_STATUS, st)} ${q.sent_at ? `<span style="margin-left:8px">Sent ${esc(fmtDate(q.sent_at))}</span>` : ''}</div></div>
-      <div class="actions"><button class="btn" id="qedit">Edit</button><button class="btn" data-print>${ICONS.print} Print / PDF</button><button class="btn primary" id="qsend">${ICONS.link} ${q.status === 'draft' ? 'Send to client' : 'Share again'}</button></div></div>
+      <div class="actions"><button class="btn" id="qedit">Edit</button><a class="btn" href="/api/quotes/${q.id}/pdf">${ICONS.download} Download PDF</a><button class="btn" id="qsend">${ICONS.link} Share link</button><button class="btn primary" id="qemail">${ICONS.mail} Email to client</button></div></div>
     <div class="detail-grid" style="grid-template-columns:minmax(0,1fr) minmax(0,320px)">
       ${quoteDoc(q, s)}
       <div class="no-print" style="display:flex;flex-direction:column;gap:20px">
@@ -883,6 +938,7 @@ async function quoteDetail(main, id) {
           ${['draft', 'sent'].includes(q.status) ? `<div class="actions" style="margin-top:14px"><button class="btn sm success" data-mark="accepted">Mark accepted</button><button class="btn sm" data-mark="declined">Mark declined</button></div>` : ''}
           ${['accepted', 'declined'].includes(q.status) ? `<div class="actions" style="margin-top:14px"><button class="btn sm" data-mark="sent">Reset to awaiting reply</button></div>` : ''}
         </div>
+        ${emailHistoryCard(q.emails)}
         <div class="card pad"><h3>Next steps</h3><div class="actions" style="flex-direction:column;align-items:stretch">
           ${q.job ? `<a class="btn" href="#/jobs/${q.job.id}">View booked job · ${esc(fmtDate(q.job.scheduled_at))}</a>` : `<button class="btn primary" id="qjob">Book job from this quote</button>`}
           ${q.invoice ? `<a class="btn" href="#/invoices/${q.invoice.id}">View invoice ${esc(q.invoice.number)}</a>` : `<button class="btn" id="qinv">Create invoice from quote</button>`}
@@ -892,21 +948,24 @@ async function quoteDetail(main, id) {
       </div></div>`;
 
   $('#qedit').onclick = () => quoteEditor(q, () => route());
+  $('#qemail').onclick = () => emailComposer({
+    path: `/quotes/${id}/email`, title: `Email quote ${q.number}`, to: q.client_email,
+    subject: `Your quote ${q.number} from ${s.company_name}`,
+    message: `Hi ${(q.client_name || '').split(' ')[0]},\n\nThank you for the opportunity to quote your project${q.title ? ` (${q.title})` : ''}. Your quote is attached${['draft', 'sent'].includes(q.status) && st !== 'expired' ? ', and you can view and accept it online with the button below' : ''}.\n\nAny questions, just reply to this email or give us a call.`
+  });
   $('#qsend').onclick = async () => {
     if (q.status === 'draft') await api(`/quotes/${id}/send`, { method: 'POST' });
     const first = (q.client_name || '').split(' ')[0];
-    const msg = `Hi ${first},\n\nThank you for the opportunity to quote your project${q.title ? ` (${q.title})` : ''}. Your quote ${q.number} comes to ${money(q.total)} including HST${q.valid_until ? ` and is valid until ${fmtDate(q.valid_until)}` : ''}.\n\nYou can view, download and accept it here:\n${link}\n\nAny questions, just reply to this email or give us a call.\n\nThanks,\n${s.company_name}${s.company_phone ? '\n' + s.company_phone : ''}`;
-    const mail = `mailto:${encodeURIComponent(q.client_email || '')}?subject=${encodeURIComponent(`Your quote ${q.number} from ${s.company_name}`)}&body=${encodeURIComponent(msg)}`;
     const sms = `sms:${encodeURIComponent(q.client_phone || '')}?&body=${encodeURIComponent(`Hi ${first}, here's your quote from ${s.company_name}: ${link}`)}`;
     const m = modal({
       title: 'Send quote to client',
       body: `<p style="margin:0 0 14px">Your client gets a branded page where they can view, download and <b>accept or decline</b> the quote. You'll see their answer here.</p>
         <div class="field"><label>Client link</label><div style="display:flex;gap:8px"><input class="input" readonly value="${esc(link)}" id="qlink"><button class="btn" id="qcopy">Copy</button></div></div>
-        ${isLocal ? `<div class="form-error" style="margin-top:14px;background:var(--amber-bg);border-color:var(--amber-bd);color:var(--amber)">This CRM is private, so this link only opens on your own devices — clients can't open it. Use <b>Print / PDF</b> and attach the PDF to your email or text instead.</div>` : ''}
-        <div class="actions" style="margin-top:16px"><a class="btn primary" href="${mail}">Email client</a>${q.client_phone ? `<a class="btn" href="${sms}">Text client</a>` : ''}<a class="btn" href="${esc(link)}" target="_blank" rel="noopener">Preview client page</a><button class="btn" id="qpdf">${ICONS.print} Print / PDF</button></div>`,
+        ${isLocal ? `<div class="form-error" style="margin-top:14px;background:var(--amber-bg);border-color:var(--amber-bd);color:var(--amber)">This CRM is private, so this link only opens on your own devices — clients can't open it. Use <b>Email with PDF</b> instead — the PDF is attached to the email.</div>` : ''}
+        <div class="actions" style="margin-top:16px"><button class="btn primary" id="qmail2">${ICONS.mail} Email with PDF</button>${q.client_phone ? `<a class="btn" href="${sms}">Text client</a>` : ''}<a class="btn" href="${esc(link)}" target="_blank" rel="noopener">Preview client page</a><a class="btn" href="/api/quotes/${q.id}/pdf">${ICONS.download} Download PDF</a></div>`,
     });
     $('#qcopy', m.el).onclick = async () => { try { await navigator.clipboard.writeText(link); toast('Link copied'); } catch { $('#qlink', m.el).select(); document.execCommand('copy'); toast('Link copied'); } };
-    $('#qpdf', m.el).onclick = () => { m.close(); setTimeout(print, 100); };
+    $('#qmail2', m.el).onclick = () => { m.close(); $('#qemail').click(); };
     $('.x', m.el).addEventListener('click', () => route());
     if (q.status === 'draft') toast('Quote marked as sent');
   };
@@ -939,7 +998,7 @@ async function renderPublicQuote(token) {
     : `<div class="respond card no-print"><h2>${st === 'accepted' ? 'Thank you — this quote has been accepted.' : st === 'declined' ? 'This quote was declined.' : 'This quote has expired.'}</h2>
       <p>${st === 'accepted' ? "We'll contact you shortly to schedule your project." : `Please contact us${co.company_phone ? ` at ${esc(co.company_phone)}` : ''} if you'd like an updated quote.`}</p></div>`;
   app.innerHTML = `<div class="public">
-    <div class="public-bar no-print" style="justify-content:flex-end"><button class="btn" data-print>${ICONS.download} Download PDF</button></div>
+    <div class="public-bar no-print" style="justify-content:flex-end"><a class="btn" href="/api/public/quotes/${encodeURIComponent(token)}/pdf">${ICONS.download} Download PDF</a></div>
     ${quoteDoc(q, co)}${respond}</div>`;
   $$('[data-act]', app).forEach(b => b.onclick = async e => {
     e.preventDefault();
@@ -1084,6 +1143,22 @@ PAGES.settings = async (main) => {
         ${fieldHTML({ name: 'quote_deposit_percent', label: 'Default deposit on quotes (%)', type: 'number' }, s.quote_deposit_percent)}
         ${fieldHTML({ name: 'quote_terms', label: 'Default quote terms & conditions', type: 'textarea', full: true }, s.quote_terms)}
       </div><div class="actions" style="margin-top:16px"><button class="btn primary" ${isAdmin ? '' : 'disabled'}>Save company details</button></div></form>
+      <form class="card pad" id="semail" autocomplete="off"><h3>Email <span style="font-weight:400;font-size:13px">${s.smtp_user && s.smtp_pass_set ? `<span class="badge b-green" style="text-transform:none">Ready — sending from ${esc(s.smtp_user)}</span>` : '<span class="badge b-amber">Not set up</span>'}</span></h3>
+        <p style="margin:0 0 12px;color:var(--muted)">Quotes and invoices are sent from this Gmail account as branded emails with the PDF attached. Copies appear in its <b>Sent</b> folder and client replies come back to it.</p>
+        ${isAdmin ? `<details style="margin-bottom:14px"${s.smtp_pass_set ? '' : ' open'}><summary style="cursor:pointer;font-weight:600">How to get a Gmail app password (3 minutes, once)</summary>
+          <ol style="margin:10px 0 0;padding-left:20px;color:var(--ink-2);line-height:1.7">
+            <li>Sign in to the Gmail account you send from (e.g. gravitycontractorsltd@gmail.com).</li>
+            <li>Turn on <b>2-Step Verification</b> if it isn't on: <a href="https://myaccount.google.com/signinoptions/twosv" target="_blank" rel="noopener">myaccount.google.com/signinoptions/twosv</a></li>
+            <li>Open <a href="https://myaccount.google.com/apppasswords" target="_blank" rel="noopener">myaccount.google.com/apppasswords</a>, type <b>Gravity CRM</b> as the name and click <b>Create</b>.</li>
+            <li>Copy the 16-letter password Google shows and paste it below. It only works for sending email — it can't be used to sign in to your Google account.</li>
+          </ol></details>` : ''}
+        <div class="form-grid">
+          ${fieldHTML({ name: 'smtp_user', label: 'Gmail address to send from', type: 'email', placeholder: 'gravitycontractorsltd@gmail.com' }, s.smtp_user)}
+          ${fieldHTML({ name: 'smtp_pass', label: 'App password', type: 'password', placeholder: s.smtp_pass_set ? 'Saved — leave blank to keep it' : '16-letter app password' })}
+          ${fieldHTML({ name: 'email_from_name', label: 'Sender name clients see', placeholder: s.company_name }, s.email_from_name)}
+          ${fieldHTML({ name: 'smtp_host', label: 'Mail server (leave as is for Gmail)' }, s.smtp_host)}
+        </div>
+        ${isAdmin ? `<div class="actions" style="margin-top:16px"><button class="btn primary">Save email settings</button><button type="button" class="btn" id="stest" ${s.smtp_user && s.smtp_pass_set ? '' : 'disabled'}>${ICONS.mail} Send test email</button></div>` : ''}</form>
       <form class="card pad" id="slists"><h3>Lists <span style="font-weight:400;color:var(--muted);font-size:13px">— one per line</span></h3><div class="form-grid">
         ${fieldHTML({ name: 'services', label: 'Services you offer', type: 'textarea', full: true }, lines('services'))}
         ${fieldHTML({ name: 'lead_sources', label: 'Lead sources / channels', type: 'textarea', full: true }, lines('lead_sources'))}
@@ -1098,6 +1173,20 @@ PAGES.settings = async (main) => {
       </div><div class="actions" style="margin-top:16px"><button class="btn primary">Update my account</button></div></form>
     </div>`;
   $('#sco').onsubmit = async e => { e.preventDefault(); const body = Object.fromEntries(new FormData(e.target)); await api('/settings', { method: 'PUT', body }); await loadLookups(); renderShell(); toast('Company details saved'); route(); };
+  if (!isAdmin) $$('#semail input').forEach(i => { i.disabled = true; });
+  $('#semail').onsubmit = async e => {
+    e.preventDefault(); if (!isAdmin) return;
+    const body = Object.fromEntries(new FormData(e.target));
+    body.smtp_pass = String(body.smtp_pass || '').replace(/\s+/g, ''); // Google shows it in groups of 4
+    body.smtp_port = /gmail/i.test(body.smtp_host || '') ? '465' : (s.smtp_port || '465');
+    try { await api('/settings', { method: 'PUT', body }); await loadLookups(); toast('Email settings saved'); route(); } catch (err) { toast(err.message, true); }
+  };
+  $('#stest') && ($('#stest').onclick = () => formModal({
+    title: 'Send a test email', submitLabel: 'Send test',
+    fields: [{ name: 'to', label: 'Send it to', type: 'email', required: true, full: true }], values: { to: me.email },
+    onSubmit: async d => { await api('/email/test', { method: 'POST', body: d }); toast(`Test email sent to ${d.to} — check the inbox`); }
+  }));
+  if (new URLSearchParams(location.hash.split('?')[1] || '').get('email')) $('#semail').scrollIntoView({ block: 'start' });
   $('#slists').onsubmit = async e => {
     e.preventDefault(); const f = new FormData(e.target); const body = {};
     for (const k of ['services', 'lead_sources', 'expense_categories']) body[k] = String(f.get(k)).split('\n').map(x => x.trim()).filter(Boolean);

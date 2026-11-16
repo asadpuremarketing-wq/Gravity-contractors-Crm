@@ -4,6 +4,7 @@
 import { createApp } from '../src/core.js';
 import { openLibsql } from '../src/db-libsql.js';
 import { securityHeaders } from '../src/security.js';
+import { sendMailNode } from '../src/mailer-node.js';
 
 let appPromise; // created once per Vercel server instance, reused across requests
 function getApp() {
@@ -11,7 +12,7 @@ function getApp() {
     const url = process.env.TURSO_DATABASE_URL || process.env.LIBSQL_URL || process.env.DATABASE_URL;
     if (!url) throw new Error('Database not connected: set TURSO_DATABASE_URL and TURSO_AUTH_TOKEN in Vercel');
     const db = await openLibsql({ url, authToken: process.env.TURSO_AUTH_TOKEN || process.env.LIBSQL_AUTH_TOKEN });
-    return createApp({ db, setupCode: process.env.SETUP_CODE || '', production: process.env.PRODUCTION !== '0' });
+    return createApp({ db, setupCode: process.env.SETUP_CODE || '', production: process.env.PRODUCTION !== '0', sendMail: sendMailNode });
   })().catch(e => { appPromise = null; throw e; });
 }
 

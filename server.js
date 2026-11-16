@@ -9,6 +9,7 @@ import { createApp } from './src/core.js';
 import { openSqlite } from './src/db-sqlite.js';
 import { securityHeaders } from './src/security.js';
 import { today } from './src/time.js';
+import { sendMailNode } from './src/mailer-node.js';
 
 const ROOT = dirname(fileURLToPath(import.meta.url));
 const PUBLIC = join(ROOT, 'public');
@@ -20,7 +21,7 @@ const TRUST_PROXY = !!process.env.TRUST_PROXY;
 export const DB_PATH = resolve(ROOT, process.env.CRM_DB || 'data/gravity.db');
 
 const db = openSqlite(DB_PATH);
-const app = createApp({ db, setupCode: process.env.SETUP_CODE || '', production: process.env.NODE_ENV === 'production' });
+const app = createApp({ db, setupCode: process.env.SETUP_CODE || '', production: process.env.NODE_ENV === 'production', sendMail: sendMailNode });
 
 const MIME = { '.html': 'text/html; charset=utf-8', '.css': 'text/css; charset=utf-8', '.js': 'text/javascript; charset=utf-8', '.svg': 'image/svg+xml', '.png': 'image/png', '.ico': 'image/x-icon', '.json': 'application/json' };
 

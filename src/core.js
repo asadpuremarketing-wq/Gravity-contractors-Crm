@@ -1,8 +1,20 @@
 // The CRM itself: every API endpoint, permission check and calculation.
 // Runs unchanged on this computer (server.js) and on Cloudflare (worker.js) — each passes in its own database.
-import { SCHEMA, DEFAULT_SETTINGS, LIST_SETTINGS, STAMPED, BACKUP_TABLES } from './schema.js';
+import { SCHEMA, DEFAULT_SETTINGS, LIST_SETTINGS, SECRET_SETTINGS, STAMPED, BACKUP_TABLES, ADDED_COLUMNS } from './schema.js';
 import { today, nowMinute, nowStamp, addDays, periodRange, lastMonths } from './time.js';
 import { hashPassword, checkPassword, randomToken, safeEqual } from './security.js';
+import { buildDocumentPdf, money } from './documents.js';
+import { brandedEmail } from './email.js';
+import { LOGO_PNG_BASE64 } from './brand-logo.js';
+
+const fmtDate = s => { if (!s) return ''; const [y, m, d] = String(s).slice(0, 10).split('-').map(Number); return new Date(Date.UTC(y, m - 1, d)).toLocaleDateString('en-CA', { month: 'short', day: 'numeric', year: 'numeric', timeZone: 'UTC' }); };
+const EMAIL_RE = /^[^\s@<>(),;:"]+@[^\s@<>(),;:"]+\.[^\s@<>(),;:"]+$/;
+const parseEmails = (v, what) => {
+  const list = String(v || '').split(/[,;\s]+/).map(s => s.trim()).filter(Boolean);
+  for (const e of list) if (!EMAIL_RE.test(e)) throw new HttpError(400, `"${e}" doesn't look like a valid ${what} email address`);
+  if (list.length > 5) throw new HttpError(400, `Up to 5 ${what} addresses at a time`);
+  return list;
+};
 
 const SESSION_DAYS = 30;
 const LOCK_MS = 15 * 60 * 1000;
@@ -16,22 +28,29 @@ const LOCKED = () => new HttpError(429, 'Too many attempts. For your security, t
  * @param {{ db: object, setupCode?: string, production?: boolean }} config
  * @returns {{ handle: (req) => Promise<{status:number, headers:object, cookies:string[], body:any}>, ready: () => Promise<void> }}
  */
-export function createApp({ db, setupCode = '', production = false }) {
+export function createApp({ db, setupCode = '', production = false, sendMail = null }) {
   const SETUP_LOCKED = production && !setupCode;
 
   // ---------- one-time setup of tables and default settings ----------
   let readyPromise;
   const ready = () => readyPromise ||= (async () => {
     await db.execMany(SCHEMA);
+    // add columns introduced after the first release to databases created before them (data is untouched)
+    for (const [table, column] of ADDED_COLUMNS) {
+      const has = await db.get(`SELECT COUNT(*) n FROM pragma_table_info('${table}') WHERE name='${column}'`);
+      if (!has?.n) await db.run(`ALTER TABLE ${table} ADD COLUMN ${column} TEXT`);
+    }
     for (const [k, v] of Object.entries(DEFAULT_SETTINGS)) await db.run('INSERT OR IGNORE INTO settings (key, value) VALUES (?, ?)', [k, v]);
   })().catch(e => { readyPromise = null; throw e; });
 
   // ---------- small data helpers ----------
-  async function getSettings() {
+  // Secrets (the email app password) are only read internally; the browser just learns whether one is saved.
+  async function getSettings({ secrets = false } = {}) {
     const out = {};
     for (const r of await db.all('SELECT key, value FROM settings')) {
       try { out[r.key] = LIST_SETTINGS.includes(r.key) ? JSON.parse(r.value) : r.value; } catch { out[r.key] = r.value; }
     }
+    if (!secrets) { out.smtp_pass_set = !!out.smtp_pass; for (const k of SECRET_SETTINGS) delete out[k]; }
     return out;
   }
   async function one(sql, params) { const r = await db.get(sql, params); return r ? (Object.values(r)[0] ?? 0) : 0; }
@@ -50,6 +69,7 @@ export function createApp({ db, setupCode = '', production = false }) {
   // result is identical on every database — some hosted ones don't enforce links on every connection.
   const CASCADE = {
     customers: [
+      "DELETE FROM email_log WHERE kind='invoice' AND ref_id IN (SELECT id FROM invoices WHERE customer_id=?)",
       'DELETE FROM payments WHERE invoice_id IN (SELECT id FROM invoices WHERE customer_id=?)',
       'UPDATE quotes SET invoice_id=NULL WHERE invoice_id IN (SELECT id FROM invoices WHERE customer_id=?)',
       'DELETE FROM invoices WHERE customer_id=?',
@@ -61,7 +81,8 @@ export function createApp({ db, setupCode = '', production = false }) {
       'UPDATE quotes SET customer_id=NULL WHERE customer_id=?'
     ],
     jobs: ['UPDATE expenses SET job_id=NULL WHERE job_id=?', 'UPDATE invoices SET job_id=NULL WHERE job_id=?', 'UPDATE quotes SET job_id=NULL WHERE job_id=?'],
-    invoices: ['DELETE FROM payments WHERE invoice_id=?', 'UPDATE quotes SET invoice_id=NULL WHERE invoice_id=?'],
+    invoices: ['DELETE FROM payments WHERE invoice_id=?', 'UPDATE quotes SET invoice_id=NULL WHERE invoice_id=?', "DELETE FROM email_log WHERE kind='invoice' AND ref_id=?"],
+    quotes: ["DELETE FROM email_log WHERE kind='quote' AND ref_id=?"],
     leads: ['UPDATE quotes SET lead_id=NULL WHERE lead_id=?'],
     campaigns: ['UPDATE leads SET campaign_id=NULL WHERE campaign_id=?']
   };
@@ -96,7 +117,7 @@ export function createApp({ db, setupCode = '', production = false }) {
   }
   // today's date is server-generated (YYYY-MM-DD), so it is safe to place directly in the SQL
   const INVOICE_SELECT = () => `
-    SELECT i.*, c.name customer_name, c.email customer_email, c.phone customer_phone, c.address customer_address, c.city customer_city,
+    SELECT i.*, c.name customer_name, c.email customer_email, c.phone customer_phone, c.address customer_address, c.city customer_city, c.postal_code customer_postal,
       COALESCE((SELECT SUM(amount) FROM payments p WHERE p.invoice_id=i.id),0) amount_paid,
       CASE WHEN i.status IN ('sent','partial') AND i.due_date < '${today()}' THEN 'overdue' ELSE i.status END display_status
     FROM invoices i JOIN customers c ON c.id=i.customer_id`;
@@ -109,26 +130,89 @@ export function createApp({ db, setupCode = '', production = false }) {
   async function quoteToCustomer(q) {
     if (q.customer_id) return q.customer_id;
     const lead = q.lead_id ? await db.get('SELECT * FROM leads WHERE id=?', [q.lead_id]) : null;
-    const cid = lead?.customer_id || await insertRow('customers', { name: q.client_name, phone: q.client_phone, email: q.client_email, address: q.client_address, city: q.client_city, source: lead?.source || null });
+    const cid = lead?.customer_id || await insertRow('customers', { name: q.client_name, phone: q.client_phone, email: q.client_email, address: q.client_address, city: q.client_city, postal_code: q.client_postal, source: lead?.source || null });
     if (lead) await db.run(`UPDATE leads SET status='won', customer_id=?, converted_at=COALESCE(converted_at, ?) WHERE id=?`, [cid, nowStamp(), lead.id]);
     await db.run('UPDATE quotes SET customer_id=? WHERE id=?', [cid, q.id]);
     return cid;
+  }
+
+  // ---------- PDFs & email ----------
+  const cityLine = (city, postal) => [city, postal].filter(Boolean).join(' ');
+  const docFilename = (kind, number, s) => `${kind} ${number} - ${String(s.company_name || 'Gravity Contractors').replace(/[^\w .-]/g, '').trim().replace(/[. ]+$/, '')}.pdf`;
+  async function loadInvoice(id) {
+    const inv = await db.get(INVOICE_SELECT() + ' WHERE i.id=?', [id]);
+    if (!inv) return null;
+    inv.items = JSON.parse(inv.items || '[]');
+    inv.payments = await db.all('SELECT * FROM payments WHERE invoice_id=? ORDER BY date', [id]);
+    return inv;
+  }
+  function invoiceDocData(inv, s) {
+    const balance = round2(inv.total - inv.amount_paid);
+    return {
+      kind: 'Invoice', number: inv.number, company: s, clientLabel: 'Bill to',
+      client: { name: inv.customer_name, address: inv.customer_address, city: cityLine(inv.customer_city, inv.customer_postal), phone: inv.customer_phone, email: inv.customer_email },
+      dates: [['Invoice date', fmtDate(inv.issue_date)], ...(inv.due_date ? [['Due date', fmtDate(inv.due_date)]] : [])],
+      items: inv.items, tax_rate: inv.tax_rate, subtotal: inv.subtotal, tax: inv.tax, total: inv.total,
+      after: [['Paid', money(inv.amount_paid)], ['Balance due', money(balance), true]],
+      sections: inv.notes ? [['Notes', inv.notes]] : [],
+      stamp: inv.status === 'void' ? { text: 'VOID — this invoice has been cancelled', tone: 'no' } : inv.display_status === 'paid' ? { text: 'PAID IN FULL — thank you!', tone: 'ok' } : null
+    };
+  }
+  function quoteDocData(q, s) {
+    const deposit = q.deposit_percent > 0 ? round2(q.total * q.deposit_percent / 100) : 0;
+    return {
+      kind: 'Quote', number: q.number, company: s, clientLabel: 'Prepared for', title: q.title,
+      client: { name: q.client_name, address: q.client_address, city: cityLine(q.client_city, q.client_postal), phone: q.client_phone, email: q.client_email },
+      dates: [['Quote date', fmtDate(q.issue_date)], ...(q.valid_until ? [['Valid until', fmtDate(q.valid_until)]] : [])],
+      items: q.items, tax_rate: q.tax_rate, subtotal: q.subtotal, tax: q.tax, total: q.total,
+      after: deposit ? [[`Deposit to book (${q.deposit_percent}%)`, money(deposit), true]] : [],
+      sections: [['Scope of work', q.scope]], terms: q.terms,
+      stamp: q.status === 'accepted' ? { text: `ACCEPTED${q.responded_by ? ` by ${q.responded_by}` : ''}${q.responded_at ? ` on ${fmtDate(q.responded_at)}` : ''}`, tone: 'ok' }
+        : q.status === 'declined' ? { text: `DECLINED${q.responded_at ? ` on ${fmtDate(q.responded_at)}` : ''}`, tone: 'no' } : null,
+      signature: true
+    };
+  }
+  const pdfDownload = async (data, filename) => ({ __download: await buildDocumentPdf(data), filename, type: 'application/pdf' });
+  async function markQuoteSent(qt) {
+    if (qt.status === 'draft') await db.run(`UPDATE quotes SET status='sent', sent_at=? WHERE id=?`, [nowStamp(), qt.id]);
+    if (qt.lead_id) await db.run(`UPDATE leads SET status=CASE WHEN status IN ('new','contacted') THEN 'quoted' ELSE status END, estimate=? WHERE id=?`, [qt.subtotal, qt.lead_id]);
+  }
+  const emailHistory = (kind, id) => db.all('SELECT to_addr, cc_addr, subject, attached, sent_by, sent_at FROM email_log WHERE kind=? AND ref_id=? ORDER BY id DESC', [kind, id]);
+
+  /** Sends one branded email through the account saved in Settings → Email, and records it. */
+  async function deliver({ to, cc = [], subject, html, text, attachment = null, log = null, user }) {
+    if (!sendMail) throw new HttpError(501, "Sending email isn't available on this hosting. Use Download PDF and attach it to your own email.");
+    const s = await getSettings({ secrets: true });
+    if (!s.smtp_user || !s.smtp_pass) throw new HttpError(400, "Email isn't set up yet. An admin can add the Gmail address and app password in Settings → Email.");
+    const message = {
+      from: { name: s.email_from_name || s.company_name || 'Gravity Contractors Ltd.', address: s.smtp_user },
+      to, cc: cc.length ? cc : undefined, replyTo: s.company_email || undefined, subject, html, text,
+      attachments: [{ filename: 'logo.png', content: Uint8Array.from(atob(LOGO_PNG_BASE64), ch => ch.charCodeAt(0)), contentType: 'image/png', cid: 'gc-logo' }, ...(attachment ? [attachment] : [])]
+    };
+    try { await sendMail({ host: s.smtp_host || 'smtp.gmail.com', port: s.smtp_port || 465, user: s.smtp_user, pass: s.smtp_pass }, message); }
+    catch (e) {
+      const auth = e.code === 'EAUTH' || /\b535\b|Username and Password|BadCredentials|Invalid login/i.test(String(e.message));
+      console.error('Email failed:', e.code, e.message);
+      throw new HttpError(auth ? 400 : 502, auth ? 'The email account rejected the sign-in. Check the Gmail address and app password in Settings → Email.' : `The email couldn't be sent (${e.code || 'connection problem'}). Please try again in a minute.`);
+    }
+    if (log) await db.run('INSERT INTO email_log (kind, ref_id, to_addr, cc_addr, subject, attached, sent_by, sent_at) VALUES (?,?,?,?,?,?,?,?)',
+      [log.kind, log.id, to.join(', '), cc.join(', ') || null, subject, attachment ? 1 : 0, user?.name || null, nowStamp()]);
   }
 
   // ---------- simple list/create/edit/delete resources ----------
   const like = q => `%${q.q || ''}%`;
   const RESOURCES = {
     customers: {
-      fields: ['name', 'phone', 'email', 'address', 'city', 'source', 'notes'], required: ['name'],
+      fields: ['name', 'phone', 'email', 'address', 'city', 'postal_code', 'source', 'notes'], required: ['name'],
       list: q => db.all(`
         SELECT c.*, (SELECT COUNT(*) FROM jobs j WHERE j.customer_id=c.id) job_count,
           (SELECT COALESCE(SUM(final_price),0) FROM jobs j WHERE j.customer_id=c.id AND j.status='completed') lifetime_value,
           (SELECT MAX(scheduled_at) FROM jobs j WHERE j.customer_id=c.id) last_job
-        FROM customers c WHERE (:q = '' OR c.name LIKE :like OR c.phone LIKE :like OR c.email LIKE :like OR c.address LIKE :like OR c.city LIKE :like)
+        FROM customers c WHERE (:q = '' OR c.name LIKE :like OR c.phone LIKE :like OR c.email LIKE :like OR c.address LIKE :like OR c.city LIKE :like OR c.postal_code LIKE :like)
         ORDER BY c.name COLLATE NOCASE`, { q: q.q || '', like: like(q) })
     },
     leads: {
-      fields: ['name', 'phone', 'email', 'address', 'city', 'service', 'source', 'campaign_id', 'status', 'estimate', 'follow_up_date', 'notes'], required: ['name'],
+      fields: ['name', 'phone', 'email', 'address', 'city', 'postal_code', 'service', 'source', 'campaign_id', 'status', 'estimate', 'follow_up_date', 'notes'], required: ['name'],
       list: q => db.all(`
         SELECT l.*, cp.name campaign_name FROM leads l LEFT JOIN campaigns cp ON cp.id=l.campaign_id
         WHERE (:status = '' OR l.status = :status) AND (:q = '' OR l.name LIKE :like OR l.phone LIKE :like OR l.email LIKE :like OR l.city LIKE :like)
@@ -136,7 +220,7 @@ export function createApp({ db, setupCode = '', production = false }) {
       { status: q.status || '', q: q.q || '', like: like(q) })
     },
     jobs: {
-      fields: ['customer_id', 'service', 'address', 'city', 'scheduled_at', 'duration_min', 'status', 'quoted_price', 'final_price', 'crew', 'notes'], required: ['customer_id', 'scheduled_at'],
+      fields: ['customer_id', 'service', 'address', 'city', 'postal_code', 'scheduled_at', 'duration_min', 'status', 'quoted_price', 'final_price', 'crew', 'notes'], required: ['customer_id', 'scheduled_at'],
       list: q => db.all(`
         SELECT j.*, c.name customer_name, c.phone customer_phone,
           (SELECT id FROM invoices i WHERE i.job_id=j.id LIMIT 1) invoice_id
@@ -152,8 +236,8 @@ export function createApp({ db, setupCode = '', production = false }) {
         if (status && status !== 'completed') data.completed_at = null;
         if (status === 'completed' && (data.final_price ?? existing?.final_price) == null) data.final_price = data.quoted_price ?? existing?.quoted_price ?? 0;
         if (!data.address && !existing && data.customer_id) {
-          const c = await db.get('SELECT address, city FROM customers WHERE id=?', [data.customer_id]);
-          if (c) { data.address = c.address; data.city = data.city || c.city; }
+          const c = await db.get('SELECT address, city, postal_code FROM customers WHERE id=?', [data.customer_id]);
+          if (c) { data.address = c.address; data.city = data.city || c.city; data.postal_code = data.postal_code || c.postal_code; }
         }
       }
     },
@@ -316,6 +400,7 @@ export function createApp({ db, setupCode = '', production = false }) {
     if (a === 'public' && b === 'quotes' && c) {
       const qt = await getQuote('q.token=?', c);
       if (!qt || qt.status === 'draft') throw new HttpError(404, 'This quote link is not valid.');
+      if (method === 'GET' && parts[3] === 'pdf') return pdfDownload(quoteDocData(qt, await getSettings()), docFilename('Quote', qt.number, await getSettings()));
       if (method === 'GET') {
         const { token, customer_id, lead_id, job_id, invoice_id, ...safe } = qt;
         const s = await getSettings();
@@ -344,9 +429,9 @@ export function createApp({ db, setupCode = '', production = false }) {
     if (a === 'reports') return reports(q);
     if (a === 'lookups') return {
       settings: await getSettings(),
-      customers: await db.all('SELECT id, name, address, city, phone, email FROM customers ORDER BY name COLLATE NOCASE'),
+      customers: await db.all('SELECT id, name, address, city, postal_code, phone, email FROM customers ORDER BY name COLLATE NOCASE'),
       campaigns: await db.all('SELECT id, name FROM campaigns ORDER BY created_at DESC'),
-      leads: await db.all(`SELECT id, name, city, address, phone, email, service FROM leads WHERE status NOT IN ('won','lost') AND customer_id IS NULL ORDER BY created_at DESC`)
+      leads: await db.all(`SELECT id, name, city, address, postal_code, phone, email, service FROM leads WHERE status NOT IN ('won','lost') AND customer_id IS NULL ORDER BY created_at DESC`)
     };
 
     if (a === 'settings') {
@@ -355,6 +440,7 @@ export function createApp({ db, setupCode = '', production = false }) {
         if (user.role !== 'admin') throw new HttpError(403, 'Admins only');
         for (const [k, v] of Object.entries(body)) {
           if (!(k in DEFAULT_SETTINGS)) continue; // only known settings can be changed
+          if (SECRET_SETTINGS.includes(k) && !String(v ?? '').trim()) continue; // blank = keep the saved password
           await db.run('INSERT INTO settings (key,value) VALUES (?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value', [k, typeof v === 'string' ? v : JSON.stringify(v)]);
         }
         return getSettings();
@@ -403,11 +489,21 @@ export function createApp({ db, setupCode = '', production = false }) {
       if (user.role !== 'admin') throw new HttpError(403, 'Admins only');
       const tables = {};
       for (const t of BACKUP_TABLES) tables[t] = await db.all(`SELECT * FROM ${t}`);
+      tables.settings = tables.settings.filter(r => !SECRET_SETTINGS.includes(r.key)); // the email password stays out of backups
       return { __download: JSON.stringify({ app: 'gravity-contractors-crm', format: 1, exported_at: nowStamp(), tables }, null, 1), filename: `gravity-crm-backup-${today()}.json`, type: 'application/json' };
     }
 
+    if (a === 'email' && b === 'test' && method === 'POST') {
+      if (user.role !== 'admin') throw new HttpError(403, 'Admins only');
+      const to = parseEmails(body.to, 'recipient'); if (!to.length) bad('Enter an address to send the test to');
+      const s = await getSettings();
+      const { html, text } = brandedEmail({ company: s, heading: 'Email is working', message: `This is a test message from your ${s.company_name || 'Gravity Contractors'} CRM.\n\nQuotes and invoices you send will look like this, with the PDF attached.`, summary: [['Sent from', s.smtp_user || ''], ['Sent by', user.name]] });
+      await deliver({ to, subject: `Test email from ${s.company_name || 'Gravity Contractors'} CRM`, html, text, user });
+      return { ok: true };
+    }
+
     if (a === 'calendar') {
-      return db.all(`SELECT j.id, j.scheduled_at, j.status, j.service, j.city, j.address, c.name customer_name
+      return db.all(`SELECT j.id, j.scheduled_at, j.status, j.service, j.city, j.address, j.postal_code, c.name customer_name
         FROM jobs j JOIN customers c ON c.id=j.customer_id WHERE substr(j.scheduled_at,1,10) BETWEEN ? AND ? ORDER BY j.scheduled_at`, [q.from || '', q.to || '']);
     }
 
@@ -425,9 +521,9 @@ export function createApp({ db, setupCode = '', production = false }) {
       return db.tx(async () => {
         const l = await db.get('SELECT * FROM leads WHERE id=?', [id]);
         if (!l) throw new HttpError(404, 'Lead not found');
-        const customerId = l.customer_id || await insertRow('customers', { name: l.name, phone: l.phone, email: l.email, address: l.address, city: l.city, source: l.source, notes: l.notes });
+        const customerId = l.customer_id || await insertRow('customers', { name: l.name, phone: l.phone, email: l.email, address: l.address, city: l.city, postal_code: l.postal_code, source: l.source, notes: l.notes });
         await db.run(`UPDATE leads SET status='won', customer_id=?, converted_at=? WHERE id=?`, [customerId, nowStamp(), id]);
-        const jobId = body.scheduled_at ? await insertRow('jobs', { customer_id: customerId, service: body.service || l.service, address: l.address, city: l.city, scheduled_at: body.scheduled_at, quoted_price: Number(body.quoted_price ?? l.estimate ?? 0), status: 'booked' }) : null;
+        const jobId = body.scheduled_at ? await insertRow('jobs', { customer_id: customerId, service: body.service || l.service, address: l.address, city: l.city, postal_code: l.postal_code, scheduled_at: body.scheduled_at, quoted_price: Number(body.quoted_price ?? l.estimate ?? 0), status: 'booked' }) : null;
         return { customer_id: customerId, job_id: jobId };
       });
     }
@@ -450,11 +546,39 @@ export function createApp({ db, setupCode = '', production = false }) {
           AND (:q = '' OR number LIKE :like OR customer_name LIKE :like) ORDER BY issue_date DESC, id DESC`, { status: q.status || '', q: q.q || '', like: like(q) });
       }
       if (method === 'GET' && id && !c) {
-        const inv = await db.get(INVOICE_SELECT() + ' WHERE i.id=?', [id]);
+        const inv = await loadInvoice(id);
         if (!inv) throw new HttpError(404, 'Invoice not found');
-        inv.items = JSON.parse(inv.items || '[]');
-        inv.payments = await db.all('SELECT * FROM payments WHERE invoice_id=? ORDER BY date', [id]);
+        inv.emails = await emailHistory('invoice', id);
         return inv;
+      }
+      if (method === 'GET' && id && c === 'pdf') {
+        const inv = await loadInvoice(id);
+        if (!inv) throw new HttpError(404, 'Invoice not found');
+        const s = await getSettings();
+        return pdfDownload(invoiceDocData(inv, s), docFilename('Invoice', inv.number, s));
+      }
+      if (method === 'POST' && id && c === 'email') {
+        const inv = await loadInvoice(id);
+        if (!inv) throw new HttpError(404, 'Invoice not found');
+        if (inv.status === 'void') bad('This invoice is void — it cannot be emailed');
+        const s = await getSettings();
+        const to = parseEmails(body.to, 'recipient'); if (!to.length) bad("Enter the client's email address");
+        const cc = parseEmails(body.cc, 'CC');
+        const balance = round2(inv.total - inv.amount_paid);
+        const filename = docFilename('Invoice', inv.number, s);
+        const attach = body.attach !== false;
+        const subject = String(body.subject || `Invoice ${inv.number} from ${s.company_name}`).slice(0, 200);
+        const { html, text } = brandedEmail({
+          company: s, heading: `Invoice ${inv.number}`, message: body.message || '',
+          preheader: `Invoice ${inv.number}: ${money(balance)} due${inv.due_date ? ` by ${fmtDate(inv.due_date)}` : ''}`,
+          summary: [['Invoice', inv.number], ['Invoice date', fmtDate(inv.issue_date)], ...(inv.due_date ? [['Due date', fmtDate(inv.due_date)]] : []),
+            ['Total (incl. HST)', money(inv.total)], ...(inv.amount_paid > 0 ? [['Paid', money(inv.amount_paid)]] : []), [balance > 0 ? 'Balance due' : 'Balance', money(balance), true]],
+          attachmentName: attach ? filename : ''
+        });
+        await deliver({ to, cc, subject, html, text, user, log: { kind: 'invoice', id },
+          attachment: attach ? { filename, content: await buildDocumentPdf(invoiceDocData(inv, s)), contentType: 'application/pdf' } : null });
+        if (inv.status === 'draft') await db.run(`UPDATE invoices SET status='sent' WHERE id=?`, [id]);
+        return { ok: true, to };
       }
       if ((method === 'POST' && !id) || (method === 'PUT' && id && !c)) {
         const s = await getSettings();
@@ -498,17 +622,51 @@ export function createApp({ db, setupCode = '', production = false }) {
         if (!qt) throw new HttpError(404, 'Quote not found');
         qt.job = qt.job_id ? await db.get('SELECT id, scheduled_at, status FROM jobs WHERE id=?', [qt.job_id]) : null;
         qt.invoice = qt.invoice_id ? await db.get('SELECT id, number FROM invoices WHERE id=?', [qt.invoice_id]) : null;
+        qt.emails = await emailHistory('quote', id);
         return qt;
+      }
+      if (method === 'GET' && id && c === 'pdf') {
+        const qt = await getQuote('q.id=?', id);
+        if (!qt) throw new HttpError(404, 'Quote not found');
+        const s = await getSettings();
+        return pdfDownload(quoteDocData(qt, s), docFilename('Quote', qt.number, s));
+      }
+      if (method === 'POST' && id && c === 'email') {
+        const qt = await getQuote('q.id=?', id);
+        if (!qt) throw new HttpError(404, 'Quote not found');
+        const s = await getSettings();
+        const to = parseEmails(body.to, 'recipient'); if (!to.length) bad("Enter the client's email address");
+        const cc = parseEmails(body.cc, 'CC');
+        const filename = docFilename('Quote', qt.number, s);
+        const attach = body.attach !== false;
+        const deposit = qt.deposit_percent > 0 ? round2(qt.total * qt.deposit_percent / 100) : 0;
+        const subject = String(body.subject || `Your quote ${qt.number} from ${s.company_name}`).slice(0, 200);
+        const open = ['draft', 'sent'].includes(qt.status) && qt.display_status !== 'expired';
+        const { html, text } = brandedEmail({
+          company: s, heading: qt.title ? `Your quote: ${qt.title}` : `Your quote ${qt.number}`, message: body.message || '',
+          preheader: `Quote ${qt.number}: ${money(qt.total)} including HST`,
+          summary: [['Quote', qt.number], ...(qt.valid_until ? [['Valid until', fmtDate(qt.valid_until)]] : []), ['Subtotal', money(qt.subtotal)], [`HST (${qt.tax_rate}%)`, money(qt.tax)],
+            ...(deposit ? [[`Deposit to book (${qt.deposit_percent}%)`, money(deposit)]] : []), ['Total', money(qt.total), true]],
+          button: open ? { label: 'View & accept your quote', url: `${ctx.url.origin}/q/${qt.token}` } : null,
+          attachmentName: attach ? filename : ''
+        });
+        await deliver({ to, cc, subject, html, text, user, log: { kind: 'quote', id },
+          attachment: attach ? { filename, content: await buildDocumentPdf(quoteDocData(qt, s)), contentType: 'application/pdf' } : null });
+        await markQuoteSent(qt);
+        return { ok: true, to };
       }
       if ((method === 'POST' && !id) || (method === 'PUT' && id && !c)) {
         const s = await getSettings();
         const existing = id ? await db.get('SELECT * FROM quotes WHERE id=?', [id]) : null;
         if (id && !existing) throw new HttpError(404, 'Quote not found');
-        const data = pick(body, ['customer_id', 'lead_id', 'client_name', 'client_email', 'client_phone', 'client_address', 'client_city', 'title', 'issue_date', 'valid_until', 'tax_rate', 'deposit_percent', 'status', 'scope', 'terms', 'number']);
+        const data = pick(body, ['customer_id', 'lead_id', 'client_name', 'client_email', 'client_phone', 'client_address', 'client_city', 'client_postal', 'title', 'issue_date', 'valid_until', 'tax_rate', 'deposit_percent', 'status', 'scope', 'terms', 'number']);
         // fill client details from the linked customer / lead when not typed in
-        const src = data.customer_id ? await db.get('SELECT name, email, phone, address, city FROM customers WHERE id=?', [data.customer_id])
-          : data.lead_id ? await db.get('SELECT name, email, phone, address, city FROM leads WHERE id=?', [data.lead_id]) : null;
-        if (src) for (const k of ['name', 'email', 'phone', 'address', 'city']) if (data['client_' + k] == null) data['client_' + k] = src[k];
+        const src = data.customer_id ? await db.get('SELECT name, email, phone, address, city, postal_code FROM customers WHERE id=?', [data.customer_id])
+          : data.lead_id ? await db.get('SELECT name, email, phone, address, city, postal_code FROM leads WHERE id=?', [data.lead_id]) : null;
+        if (src) {
+          for (const k of ['name', 'email', 'phone', 'address', 'city']) if (data['client_' + k] == null) data['client_' + k] = src[k];
+          if (data.client_postal == null) data.client_postal = src.postal_code;
+        }
         if (!id && !data.client_name) bad('Client name is required');
         const taxRate = data.tax_rate ?? existing?.tax_rate ?? s.tax_rate;
         if ('items' in body || !id) {
@@ -532,8 +690,7 @@ export function createApp({ db, setupCode = '', production = false }) {
       if (method === 'POST' && id && c === 'send') {
         const qt = await db.get('SELECT * FROM quotes WHERE id=?', [id]);
         if (!qt) throw new HttpError(404, 'Quote not found');
-        if (qt.status === 'draft') await db.run(`UPDATE quotes SET status='sent', sent_at=? WHERE id=?`, [nowStamp(), id]);
-        if (qt.lead_id) await db.run(`UPDATE leads SET status=CASE WHEN status IN ('new','contacted') THEN 'quoted' ELSE status END, estimate=? WHERE id=?`, [qt.subtotal, qt.lead_id]);
+        await markQuoteSent(qt);
         return { ok: true, token: qt.token };
       }
       if (method === 'POST' && id && c === 'job') {
@@ -543,7 +700,7 @@ export function createApp({ db, setupCode = '', production = false }) {
           if (qt.job_id) return { id: qt.job_id };
           if (!body.scheduled_at) bad('Pick a date and time for the job');
           const cid = await quoteToCustomer(qt);
-          const jobId = await insertRow('jobs', { customer_id: cid, service: body.service || null, address: qt.client_address, city: qt.client_city, scheduled_at: body.scheduled_at, quoted_price: qt.subtotal, status: 'booked', notes: `From quote ${qt.number}${qt.title ? ` — ${qt.title}` : ''}` });
+          const jobId = await insertRow('jobs', { customer_id: cid, service: body.service || null, address: qt.client_address, city: qt.client_city, postal_code: qt.client_postal, scheduled_at: body.scheduled_at, quoted_price: qt.subtotal, status: 'booked', notes: `From quote ${qt.number}${qt.title ? ` — ${qt.title}` : ''}` });
           await db.run(`UPDATE quotes SET job_id=?, status=CASE WHEN status IN ('draft','sent') THEN 'accepted' ELSE status END, responded_at=COALESCE(responded_at, ?) WHERE id=?`, [jobId, nowStamp(), id]);
           return { id: jobId };
         });

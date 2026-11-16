@@ -35,11 +35,11 @@ export async function startServer(extraEnv = {}) {
     const dbFile = extraEnv.CRM_DB || join(dir, 'test.db');
     proc = spawn(process.execPath, ['--no-warnings', 'tests/vercel-local.mjs'], {
       cwd: ROOT, stdio: ['ignore', 'pipe', 'pipe'],
-      env: { ...cleanEnv, PORT: String(port), TURSO_DATABASE_URL: 'file:' + dbFile.replace(/\\/g, '/'), PRODUCTION: extraEnv.NODE_ENV === 'production' ? '1' : '0', ...(extraEnv.SETUP_CODE ? { SETUP_CODE: extraEnv.SETUP_CODE } : {}) }
+      env: { ...cleanEnv, PORT: String(port), MAIL_CAPTURE_DIR: join(dir, 'mail'), TURSO_DATABASE_URL: 'file:' + dbFile.replace(/\\/g, '/'), PRODUCTION: extraEnv.NODE_ENV === 'production' ? '1' : '0', ...(extraEnv.SETUP_CODE ? { SETUP_CODE: extraEnv.SETUP_CODE } : {}) }
     });
   } else {
     proc = spawn(process.execPath, ['--no-warnings', 'server.js'], {
-      cwd: ROOT, env: { ...cleanEnv, PORT: String(port), CRM_DB: join(dir, 'test.db'), BACKUP_DIR: 'off', ...extraEnv }, stdio: ['ignore', 'pipe', 'pipe']
+      cwd: ROOT, env: { ...cleanEnv, PORT: String(port), CRM_DB: join(dir, 'test.db'), BACKUP_DIR: 'off', MAIL_CAPTURE_DIR: join(dir, 'mail'), ...extraEnv }, stdio: ['ignore', 'pipe', 'pipe']
     });
   }
   let out = '', errOut = '';
@@ -54,7 +54,7 @@ export async function startServer(extraEnv = {}) {
     for (let i = 0; i < 100; i++) { try { if ((await fetch(base + '/healthz')).ok) break; } catch { /* starting */ } await new Promise(r => setTimeout(r, 200)); }
   }
   return {
-    base, dir, target: TARGET,
+    base, dir, target: TARGET, mailDir: join(dir, 'mail'),
     // the Cloudflare simulator prints routine notices on stderr; only real errors count
     serverErrors: () => TARGET === 'worker' ? (errOut.match(/^.*(✘|\[ERROR\]|Uncaught|Server error).*$/gm) || []).join('\n') : errOut,
     async stop() {
