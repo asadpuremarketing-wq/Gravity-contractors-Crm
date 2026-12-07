@@ -3,7 +3,7 @@
 import { SCHEMA, DEFAULT_SETTINGS, LIST_SETTINGS, SECRET_SETTINGS, STAMPED, BACKUP_TABLES, ADDED_COLUMNS } from './schema.js';
 import { today, nowMinute, nowStamp, addDays, periodRange, lastMonths } from './time.js';
 import { hashPassword, checkPassword, randomToken, safeEqual } from './security.js';
-import { buildDocumentPdf, money } from './documents.js';
+import { buildDocumentPdf, buildInvoicePdf, money } from './documents.js';
 import { brandedEmail } from './email.js';
 import { LOGO_PNG_BASE64 } from './brand-logo.js';
 
@@ -111,16 +111,20 @@ export function createApp({ db, setupCode = '', production = false, sendMail = n
     else if (status === 'paid' || status === 'partial') status = 'sent';
     await db.run('UPDATE invoices SET status=? WHERE id=?', [status, id]);
   }
-  async function nextNumber(table, prefix) {
+  // next number after the highest one already used with this prefix — never below the starting number
+  async function nextNumber(table, prefix, start = 1001) {
     const rows = await db.all(`SELECT number FROM ${table} WHERE number LIKE ?`, [prefix + '%']);
-    return prefix + (rows.reduce((m, r) => Math.max(m, parseInt(r.number.slice(prefix.length), 10) || 0), 1000) + 1);
+    const floor = Math.max(1, Number(start) || 1001) - 1;
+    return prefix + (rows.reduce((m, r) => Math.max(m, parseInt(r.number.slice(prefix.length), 10) || 0), floor) + 1);
   }
+  const nextInvoiceNumber = s => nextNumber('invoices', s.invoice_prefix || 'GC-', s.invoice_start_number);
   // today's date is server-generated (YYYY-MM-DD), so it is safe to place directly in the SQL
   const INVOICE_SELECT = () => `
     SELECT i.*, c.name customer_name, c.email customer_email, c.phone customer_phone, c.address customer_address, c.city customer_city, c.postal_code customer_postal,
+      jb.service job_service, jb.address job_address, jb.city job_city, jb.postal_code job_postal,
       COALESCE((SELECT SUM(amount) FROM payments p WHERE p.invoice_id=i.id),0) amount_paid,
       CASE WHEN i.status IN ('sent','partial') AND i.due_date < '${today()}' THEN 'overdue' ELSE i.status END display_status
-    FROM invoices i JOIN customers c ON c.id=i.customer_id`;
+    FROM invoices i JOIN customers c ON c.id=i.customer_id LEFT JOIN jobs jb ON jb.id=i.job_id`;
   const QUOTE_SELECT = () => `SELECT q.*, CASE WHEN q.status='sent' AND q.valid_until < '${today()}' THEN 'expired' ELSE q.status END display_status FROM quotes q`;
   async function getQuote(where, arg) {
     const q = await db.get(`${QUOTE_SELECT()} WHERE ${where}`, [arg]);
@@ -146,16 +150,46 @@ export function createApp({ db, setupCode = '', production = false, sendMail = n
     inv.payments = await db.all('SELECT * FROM payments WHERE invoice_id=? ORDER BY date', [id]);
     return inv;
   }
-  function invoiceDocData(inv, s) {
-    const balance = round2(inv.total - inv.amount_paid);
+  /**
+   * Everything the Gravity Contractors invoice layout shows, worked out once and used by both the PDF and the
+   * on-screen invoice. The payment schedule and note follow the invoice's real state (unpaid / part-paid / paid / void).
+   */
+  function invoiceTemplate(inv, s) {
+    const display = String(s.company_name || 'Gravity Contractors').replace(/[,\s]+(ltd\.?|limited|inc\.?|incorporated|corp\.?|corporation)$/i, '').trim();
+    const contactLine = [s.company_phone && `Phone: ${s.company_phone}`, s.company_email && `Email: ${s.company_email}`, s.company_website && `Web: ${s.company_website}`].filter(Boolean).join('  |  ');
+    const total = round2(inv.total), paid = round2(inv.amount_paid), balance = round2(total - paid);
+    const onReceipt = !inv.due_date || inv.due_date <= inv.issue_date;
+    const dueText = onReceipt ? 'Due upon receipt of invoice' : `Due by ${fmtDate(inv.due_date)}`;
+    const when = onReceipt ? 'immediately upon receipt of this invoice' : `by ${fmtDate(inv.due_date)}`;
+    const pct = v => total > 0 ? `${Math.round(v / total * 100)}%` : '-';
+    const isVoid = inv.status === 'void', isPaid = !isVoid && total > 0 && balance <= 0.004;
+    const schedule = isVoid ? [['Cancelled', '-', 'This invoice has been voided']]
+      : isPaid ? [['Full Payment', '100%', `Paid in full (${money(total)})`]]
+      : paid > 0 ? [['Paid', pct(paid), `Received (${money(paid)})`], ['Balance', pct(balance), `${dueText} (${money(balance)})`]]
+      : [['Full Payment', '100%', `${dueText} (${money(total)})`]];
+    const auto = isVoid ? 'This invoice has been voided and is no longer payable.'
+      : isPaid ? 'This invoice has been paid in full. Thank you for your business.'
+      : paid > 0 ? `${money(paid)} received to date. The balance of ${money(balance)} is due ${when}.`
+      : `No prior payments or deposits have been received. Full payment is due ${when}.`;
+    // the job site if the invoice is for a job, otherwise the customer's address
+    const site = inv.job_address ? [inv.job_address, inv.job_city, inv.job_postal] : [inv.customer_address, inv.customer_city, inv.customer_postal];
+    const address = [site[0], [site[1] ? `${site[1]}, ON` : '', site[2]].filter(Boolean).join(' ')].filter(Boolean).join('\n');
+    const terms = String(s.invoice_terms || '').split('\n').map(l => l.replace(/^\s*\d+\s*[.)]\s*/, '').trim()).filter(Boolean)
+      .map(l => l.split('{hst_number}').join(s.hst_number || '-'));
     return {
-      kind: 'Invoice', number: inv.number, company: s, clientLabel: 'Bill to',
-      client: { name: inv.customer_name, address: inv.customer_address, city: cityLine(inv.customer_city, inv.customer_postal), phone: inv.customer_phone, email: inv.customer_email },
-      dates: [['Invoice date', fmtDate(inv.issue_date)], ...(inv.due_date ? [['Due date', fmtDate(inv.due_date)]] : [])],
-      items: inv.items, tax_rate: inv.tax_rate, subtotal: inv.subtotal, tax: inv.tax, total: inv.total,
-      after: [['Paid', money(inv.amount_paid)], ['Balance due', money(balance), true]],
-      sections: inv.notes ? [['Notes', inv.notes]] : [],
-      stamp: inv.status === 'void' ? { text: 'VOID — this invoice has been cancelled', tone: 'no' } : inv.display_status === 'paid' ? { text: 'PAID IN FULL — thank you!', tone: 'ok' } : null
+      number: inv.number, status: inv.display_status,
+      company: { name: s.company_name || 'Gravity Contractors Ltd.', display, contactLine, hst: s.hst_number || '' },
+      meta: [['Invoice #', inv.number], ['Date', fmtDate(inv.issue_date)], ['Valid Until', onReceipt ? 'Due Upon Receipt' : fmtDate(inv.due_date)]],
+      customer: [['Customer', inv.customer_name], ['Email', inv.customer_email], ['Phone', inv.customer_phone]],
+      project: [['Project', inv.title || inv.job_service || ''], ['Address', address]],
+      items: inv.items.map(i => ({ description: i.description, qty: i.qty, lineTotal: money(i.qty * i.unit_price), detail: Number(i.qty) !== 1 ? `${i.qty} x ${money(i.unit_price)}` : '' })),
+      scopeTotal: money(inv.subtotal),
+      schedule,
+      summary: [['Subtotal', money(inv.subtotal)], ['Taxable Subtotal', money(inv.subtotal)], [`HST (${inv.tax_rate}%)`, money(inv.tax)],
+        ...(paid > 0 && !isVoid ? [['Grand Total', money(total)], ['Paid to Date', `-${money(paid)}`]] : [])],
+      grand: paid > 0 && !isVoid ? ['BALANCE DUE', money(Math.max(0, balance))] : ['GRAND TOTAL', money(total)],
+      note: [auto, inv.notes].filter(Boolean).join(' '),
+      terms
     };
   }
   function quoteDocData(q, s) {
@@ -536,7 +570,7 @@ export function createApp({ db, setupCode = '', production = false, sendMail = n
         if (existing) return { id: existing.id };
         const s = await getSettings();
         const calc = computeInvoice([{ description: `${j.service || 'Service'} — ${[j.address, j.city].filter(Boolean).join(', ')}`, qty: 1, unit_price: j.final_price ?? j.quoted_price ?? 0 }], s.tax_rate);
-        return { id: await insertRow('invoices', { number: await nextNumber('invoices', s.invoice_prefix || 'GC-'), customer_id: j.customer_id, job_id: j.id, issue_date: today(), due_date: addDays(today(), Number(s.invoice_terms_days || 14)), items: JSON.stringify(calc.items), tax_rate: Number(s.tax_rate), subtotal: calc.subtotal, tax: calc.tax, total: calc.total, status: 'draft' }) };
+        return { id: await insertRow('invoices', { number: await nextInvoiceNumber(s), customer_id: j.customer_id, job_id: j.id, title: j.service || null, issue_date: today(), due_date: addDays(today(), Number(s.invoice_terms_days || 14)), items: JSON.stringify(calc.items), tax_rate: Number(s.tax_rate), subtotal: calc.subtotal, tax: calc.tax, total: calc.total, status: 'draft' }) };
       });
     }
 
@@ -549,13 +583,14 @@ export function createApp({ db, setupCode = '', production = false, sendMail = n
         const inv = await loadInvoice(id);
         if (!inv) throw new HttpError(404, 'Invoice not found');
         inv.emails = await emailHistory('invoice', id);
+        inv.template = invoiceTemplate(inv, await getSettings());
         return inv;
       }
       if (method === 'GET' && id && c === 'pdf') {
         const inv = await loadInvoice(id);
         if (!inv) throw new HttpError(404, 'Invoice not found');
         const s = await getSettings();
-        return pdfDownload(invoiceDocData(inv, s), docFilename('Invoice', inv.number, s));
+        return { __download: await buildInvoicePdf(invoiceTemplate(inv, s)), filename: docFilename('Invoice', inv.number, s), type: 'application/pdf' };
       }
       if (method === 'POST' && id && c === 'email') {
         const inv = await loadInvoice(id);
@@ -576,13 +611,13 @@ export function createApp({ db, setupCode = '', production = false, sendMail = n
           attachmentName: attach ? filename : ''
         });
         await deliver({ to, cc, subject, html, text, user, log: { kind: 'invoice', id },
-          attachment: attach ? { filename, content: await buildDocumentPdf(invoiceDocData(inv, s)), contentType: 'application/pdf' } : null });
+          attachment: attach ? { filename, content: await buildInvoicePdf(invoiceTemplate(inv, s)), contentType: 'application/pdf' } : null });
         if (inv.status === 'draft') await db.run(`UPDATE invoices SET status='sent' WHERE id=?`, [id]);
         return { ok: true, to };
       }
       if ((method === 'POST' && !id) || (method === 'PUT' && id && !c)) {
         const s = await getSettings();
-        const data = pick(body, ['customer_id', 'job_id', 'issue_date', 'due_date', 'tax_rate', 'status', 'notes', 'number']);
+        const data = pick(body, ['customer_id', 'job_id', 'title', 'issue_date', 'due_date', 'tax_rate', 'status', 'notes', 'number']);
         if (method === 'POST' && !data.customer_id) bad('Customer is required');
         const taxRate = data.tax_rate ?? (id ? (await db.get('SELECT tax_rate FROM invoices WHERE id=?', [id]))?.tax_rate : s.tax_rate);
         if ('items' in body || method === 'POST') {
@@ -590,7 +625,7 @@ export function createApp({ db, setupCode = '', production = false, sendMail = n
           Object.assign(data, { items: JSON.stringify(calc.items), subtotal: calc.subtotal, tax: calc.tax, total: calc.total });
         }
         if (method === 'POST') {
-          data.number = data.number || await nextNumber('invoices', s.invoice_prefix || 'GC-');
+          data.number = data.number || await nextInvoiceNumber(s);
           data.issue_date = data.issue_date || today();
           data.tax_rate = Number(taxRate);
           return { id: await insertRow('invoices', data) };
@@ -712,7 +747,7 @@ export function createApp({ db, setupCode = '', production = false, sendMail = n
           if (qt.invoice_id) return { id: qt.invoice_id };
           const cid = await quoteToCustomer(qt);
           const s = await getSettings();
-          const invId = await insertRow('invoices', { number: await nextNumber('invoices', s.invoice_prefix || 'GC-'), customer_id: cid, job_id: qt.job_id, issue_date: today(), due_date: addDays(today(), Number(s.invoice_terms_days || 14)), items: qt.items, tax_rate: qt.tax_rate, subtotal: qt.subtotal, tax: qt.tax, total: qt.total, status: 'draft', notes: `Per quote ${qt.number}` });
+          const invId = await insertRow('invoices', { number: await nextInvoiceNumber(s), customer_id: cid, job_id: qt.job_id, title: qt.title || null, issue_date: today(), due_date: addDays(today(), Number(s.invoice_terms_days || 14)), items: qt.items, tax_rate: qt.tax_rate, subtotal: qt.subtotal, tax: qt.tax, total: qt.total, status: 'draft', notes: `Per quote ${qt.number}` });
           await db.run('UPDATE quotes SET invoice_id=? WHERE id=?', [invId, id]);
           return { id: invId };
         });

@@ -26,7 +26,7 @@ export const SCHEMA = [
   `CREATE TABLE IF NOT EXISTS invoices (
     id INTEGER PRIMARY KEY, number TEXT NOT NULL UNIQUE,
     customer_id INTEGER NOT NULL REFERENCES customers(id) ON DELETE CASCADE,
-    job_id INTEGER REFERENCES jobs(id) ON DELETE SET NULL,
+    job_id INTEGER REFERENCES jobs(id) ON DELETE SET NULL, title TEXT,
     issue_date TEXT NOT NULL, due_date TEXT, items TEXT NOT NULL DEFAULT '[]', tax_rate REAL DEFAULT 13,
     subtotal REAL DEFAULT 0, tax REAL DEFAULT 0, total REAL DEFAULT 0, status TEXT NOT NULL DEFAULT 'draft',
     notes TEXT, created_at TEXT)`,
@@ -59,7 +59,7 @@ export const SCHEMA = [
 
 // Columns added after the first release. On start-up, any that an existing database is missing are added
 // (data is never touched). New databases get them straight from the CREATE TABLE statements above.
-export const ADDED_COLUMNS = [['customers', 'postal_code'], ['leads', 'postal_code'], ['jobs', 'postal_code'], ['quotes', 'client_postal']];
+export const ADDED_COLUMNS = [['customers', 'postal_code'], ['leads', 'postal_code'], ['jobs', 'postal_code'], ['quotes', 'client_postal'], ['invoices', 'title']];
 
 // Tables that carry a created_at stamp (set by the app in Ontario time, not by the database's clock).
 export const STAMPED = new Set(['users', 'customers', 'campaigns', 'leads', 'jobs', 'invoices', 'expenses', 'quotes']);
@@ -77,10 +77,23 @@ export const DEFAULT_SETTINGS = {
   company_phone: '',
   company_email: '',
   company_address: '',
+  company_website: '',
   hst_number: '',
   tax_rate: '13',
   invoice_prefix: 'GC-',
   invoice_terms_days: '14',
+  invoice_start_number: '1001', // new invoices continue from here (or from the highest existing number)
+  // one term per line; {hst_number} is replaced with the HST number from Company settings
+  invoice_terms: [
+    'This invoice is due immediately upon receipt.',
+    'Work outside the specified scope of work will be treated as an extra and invoiced separately.',
+    'Customer is responsible for providing reasonable site access and securing necessary approvals unless stated otherwise.',
+    'Materials provided by customer must be available on site prior to commencement of work.',
+    'Payments must strictly follow the payment schedule detailed on this invoice or as officially agreed upon.',
+    'Applicable taxes are assessed according to local regulatory requirements (HST #: {hst_number}).',
+    'All completed work must be inspected by the customer at the time of completion. There is no guarantee or warranty provided after the technician has left the site.',
+    'This document serves as the final billing statement for the completed scope of work described above.'
+  ].join('\n'),
   quote_prefix: 'Q-',
   quote_valid_days: '30',
   quote_deposit_percent: '0',

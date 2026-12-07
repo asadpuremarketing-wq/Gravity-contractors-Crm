@@ -100,8 +100,8 @@ t('complete the job, invoice it, mark sent and record payment', async () => {
   await run(`fill('#f_final_price','2600'); click('[data-submit]')`);
   await waitFor(`return text('#main .page-head').includes('Completed')`, 'completed badge');
   await run(`click('#jinv')`);
-  await waitFor(`return location.hash.startsWith('#/invoices/') && !!$('.doc')`, 'invoice page');
-  const doc = await run(`return text('.doc')`);
+  await waitFor(`return location.hash.startsWith('#/invoices/') && !!$('.iv')`, 'invoice page');
+  const doc = await run(`return text('.iv')`);
   assert.ok(doc.includes('GC-1001') && doc.includes('$2,600.00') && doc.includes('$338.00') && doc.includes('$2,938.00'), 'invoice: $2,600 + 13% HST $338 = $2,938');
   // Click "Mark as sent" and immediately "Record payment" — the refresh from the first click must not close the second form.
   await run(`click('#isent'); click('#ipay')`);

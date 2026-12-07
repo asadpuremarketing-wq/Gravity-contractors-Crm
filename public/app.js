@@ -620,14 +620,16 @@ PAGES.calendar = async (main, _id, params) => {
 async function invoiceEditor(values = {}, after) {
   await loadLookups();
   const s = state.lookups.settings, editing = !!values.id;
-  const due = new Date(); due.setDate(due.getDate() + Number(s.invoice_terms_days || 14));
+  const termsDays = s.invoice_terms_days === '' || s.invoice_terms_days == null ? 14 : Number(s.invoice_terms_days);
+  const due = new Date(); due.setDate(due.getDate() + termsDays);
   const v = { issue_date: todayStr(), due_date: ymd(due), tax_rate: s.tax_rate, items: [{ description: '', qty: 1, unit_price: '' }], ...values };
   const m = modal({
     title: editing ? `Edit invoice ${v.number}` : 'New invoice', wide: true,
     body: `<div class="form-error" hidden></div><div class="form-grid">
       ${fieldHTML({ name: 'customer_id', label: 'Customer', type: 'select', required: true, full: true, blank: 'Select a customer…', options: state.lookups.customers.map(c => [c.id, c.name]) }, v.customer_id)}
-      ${fieldHTML({ name: 'issue_date', label: 'Issue date', type: 'date', required: true }, v.issue_date)}
-      ${fieldHTML({ name: 'due_date', label: 'Due date', type: 'date' }, v.due_date)}
+      ${fieldHTML({ name: 'title', label: 'Project name (shown on the invoice)', full: true, placeholder: 'e.g. 3-Way Switch & GFCI Replacement' }, v.title)}
+      ${fieldHTML({ name: 'issue_date', label: 'Invoice date', type: 'date', required: true }, v.issue_date)}
+      ${fieldHTML({ name: 'due_date', label: 'Due date (same as invoice date = Due Upon Receipt)', type: 'date' }, v.due_date)}
       ${fieldHTML({ name: 'tax_rate', label: 'Tax rate (% HST)', type: 'number', step: '0.01' }, v.tax_rate)}
       ${fieldHTML({ name: 'number', label: 'Invoice number', placeholder: 'Auto' }, v.number)}</div>
       <h3 style="margin:22px 0 8px;font-size:15px">Line items</h3>
@@ -654,7 +656,7 @@ async function invoiceEditor(values = {}, after) {
   recalc();
   $('[data-save]', el).onclick = async () => {
     const body = { items: items() };
-    for (const k of ['customer_id', 'issue_date', 'due_date', 'tax_rate', 'number', 'notes']) body[k] = $(`[name=${k}]`, el).value;
+    for (const k of ['customer_id', 'title', 'issue_date', 'due_date', 'tax_rate', 'number', 'notes']) body[k] = $(`[name=${k}]`, el).value;
     body.tax_rate = Number(body.tax_rate) || 0;
     if (!body.number) delete body.number;
     try {
@@ -697,15 +699,8 @@ async function invoiceDetail(main, id) {
     <div class="page-head no-print"><div><h1>Invoice ${esc(inv.number)}</h1><div class="sub">${badge(INV_STATUS, inv.display_status)}</div></div>
       <div class="actions">${inv.status === 'draft' ? `<button class="btn" id="isent">Mark as sent</button>` : ''}<a class="btn" href="/api/invoices/${inv.id}/pdf">${ICONS.download} Download PDF</a><button class="btn" data-print>${ICONS.print} Print</button>${inv.status !== 'void' ? `<button class="btn navy" id="iemail">${ICONS.mail} Email to client</button>` : ''}
       ${inv.status !== 'void' && balance > 0.004 ? `<button class="btn primary" id="ipay">${ICONS.dollar} Record payment</button>` : ''}</div></div>
-    <div class="detail-grid" style="grid-template-columns:minmax(0,1fr) minmax(0,320px)">
-      ${docHTML({
-        kind: 'Invoice', number: inv.number, company: s,
-        client: { name: inv.customer_name, address: inv.customer_address, city: [inv.customer_city, inv.customer_postal].filter(Boolean).join(' '), phone: inv.customer_phone, email: inv.customer_email }, clientLabel: 'Bill to',
-        dates: [['Invoice date', fmtDate(inv.issue_date)], ...(inv.due_date ? [['Due date', fmtDate(inv.due_date)]] : [])],
-        items: inv.items, tax_rate: inv.tax_rate, subtotal: inv.subtotal, tax: inv.tax, total: inv.total,
-        after: [['Paid', money(inv.amount_paid)], ['Balance due', money(balance), true]],
-        sections: inv.notes ? [['Notes', inv.notes]] : []
-      })}
+    <div class="detail-grid doc-grid">
+      ${invoiceHTML(inv.template)}
       <div class="no-print" style="display:flex;flex-direction:column;gap:20px">
         <div class="card"><div class="card-head"><h3>Payments</h3></div>${inv.payments.length ? `<div class="table-wrap"><table class="t"><tbody>${inv.payments.map(p => `<tr><td>${esc(fmtDate(p.date))}<div class="s">${esc(p.method || '')}</div></td><td class="r">${money(p.amount)}</td><td style="width:40px"><button class="btn sm ghost" data-delpay="${p.id}" title="Remove payment">&times;</button></td></tr>`).join('')}</tbody></table></div>` : `<div class="empty">No payments recorded.</div>`}</div>
         ${emailHistoryCard(inv.emails)}
@@ -730,6 +725,38 @@ async function invoiceDetail(main, id) {
   $('#iedit').onclick = () => invoiceEditor(inv, () => route());
   $('#ivoid') && ($('#ivoid').onclick = async () => { if (await confirmBox('Void this invoice? It will no longer count as invoiced revenue.', 'Void')) { await api(`/invoices/${id}`, { method: 'PUT', body: { status: 'void' } }); route(); } });
   $('#idel').onclick = async () => { if (await confirmBox(`Delete invoice ${inv.number} and its payments?`)) { await api(`/invoices/${id}`, { method: 'DELETE' }); toast('Invoice deleted'); go('#/invoices'); } };
+}
+
+// ---------- invoice (Gravity Contractors' invoice layout — same as the PDF; data comes from the server) ----------
+function invoiceHTML(t) {
+  const rows = (list) => list.filter(r => r[1]).map(([l, v]) => `<div class="iv-row"><b>${esc(l)}:</b><span>${esc(v).replace(/\n/g, '<br>')}</span></div>`).join('');
+  return `<article class="iv">
+    <header class="iv-head">
+      <div><div class="iv-co">${esc(t.company.display.toUpperCase())}</div>
+        <div class="iv-sub">${esc(t.company.contactLine)}${t.company.hst ? `<br>HST #: ${esc(t.company.hst)}` : ''}</div></div>
+      <div class="iv-right"><div class="iv-title">INVOICE</div>${t.meta.map(([l, v]) => `<div>${esc(l)}: <b>${esc(v)}</b></div>`).join('')}</div>
+    </header>
+    <div class="iv-boxes">
+      <section class="iv-box"><h4>CUSTOMER DETAILS</h4>${rows(t.customer)}</section>
+      <section class="iv-box"><h4>PROJECT DETAILS</h4>${rows(t.project) || '<div class="iv-row"><span class="muted">—</span></div>'}</section>
+    </div>
+    <div class="iv-bar">DETAILED SCOPE OF WORK &amp; PRICING BREAKDOWN</div>
+    <div class="table-wrap"><table class="iv-table"><thead><tr><th>#</th><th>ITEM / SERVICE DESCRIPTION</th><th class="r">QTY</th><th class="r">LINE TOTAL</th></tr></thead><tbody>
+      ${t.items.map((it, i) => `<tr><td>${i + 1}</td><td>${esc(it.description)}${it.detail ? `<div class="muted">${esc(it.detail)}</div>` : ''}</td><td class="r">${esc(it.qty)}</td><td class="r">${esc(it.lineTotal)}</td></tr>`).join('')}
+    </tbody></table></div>
+    <div class="iv-scope">Total Scope Amount: <span>${esc(t.scopeTotal)}</span></div>
+    <div class="iv-pair">
+      <section class="iv-panel"><div class="iv-bar">PAYMENT SCHEDULE &amp; STATUS</div>
+        <table class="iv-sched"><thead><tr><th>Stage</th><th>%</th><th>Description</th></tr></thead><tbody>
+        ${t.schedule.map(r => `<tr><td><b>${esc(r[0])}</b></td><td>${esc(r[1])}</td><td>${esc(r[2])}</td></tr>`).join('')}</tbody></table></section>
+      <section class="iv-panel"><div class="iv-bar gold">FINANCIAL SUMMARY</div>
+        ${t.summary.map(([l, v]) => `<div class="iv-sum"><span>${esc(l)}</span><span>${esc(v)}</span></div>`).join('')}
+        <div class="iv-sum grand"><span>${esc(t.grand[0])}</span><span>${esc(t.grand[1])}</span></div></section>
+    </div>
+    ${t.note ? `<div class="iv-note"><b>Note:</b> ${esc(t.note)}</div>` : ''}
+    ${t.terms.length ? `<div class="iv-bar">TERMS &amp; CONDITIONS</div><ol class="iv-terms">${t.terms.map(x => `<li>${esc(x)}</li>`).join('')}</ol>` : ''}
+    <footer class="iv-foot"><span>${esc(t.company.display)} — Invoice ${esc(t.number)}</span><span>Page 1 of 1</span></footer>
+  </article>`;
 }
 
 // ---------- branded document (quotes & invoices) ----------
@@ -926,7 +953,7 @@ async function quoteDetail(main, id) {
   main.innerHTML = `<a class="back no-print" href="#/quotes">${ICONS.back.replace('<svg', '<svg width="16" height="16"')} Quotes</a>
     <div class="page-head no-print"><div><h1>Quote ${esc(q.number)}</h1><div class="sub">${badge(QUOTE_STATUS, st)} ${q.sent_at ? `<span style="margin-left:8px">Sent ${esc(fmtDate(q.sent_at))}</span>` : ''}</div></div>
       <div class="actions"><button class="btn" id="qedit">Edit</button><a class="btn" href="/api/quotes/${q.id}/pdf">${ICONS.download} Download PDF</a><button class="btn" id="qsend">${ICONS.link} Share link</button><button class="btn primary" id="qemail">${ICONS.mail} Email to client</button></div></div>
-    <div class="detail-grid" style="grid-template-columns:minmax(0,1fr) minmax(0,320px)">
+    <div class="detail-grid doc-grid">
       ${quoteDoc(q, s)}
       <div class="no-print" style="display:flex;flex-direction:column;gap:20px">
         <div class="card pad"><h3>Client response</h3>
@@ -1136,9 +1163,12 @@ PAGES.settings = async (main) => {
       <form class="card pad" id="sco"><h3>Company</h3><div class="form-grid">
         ${fieldHTML({ name: 'company_name', label: 'Company name', full: true }, s.company_name)}
         ${fieldHTML({ name: 'company_phone', label: 'Phone' }, s.company_phone)}${fieldHTML({ name: 'company_email', label: 'Email' }, s.company_email)}
+        ${fieldHTML({ name: 'company_website', label: 'Website', full: true, placeholder: 'www.gravitycontractors.ca' }, s.company_website)}
         ${fieldHTML({ name: 'company_address', label: 'Address (shown on invoices)', type: 'textarea', full: true }, s.company_address)}
         ${fieldHTML({ name: 'hst_number', label: 'HST / GST number' }, s.hst_number)}${fieldHTML({ name: 'tax_rate', label: 'Default tax rate (%)', type: 'number', step: '0.01' }, s.tax_rate)}
-        ${fieldHTML({ name: 'invoice_prefix', label: 'Invoice number prefix' }, s.invoice_prefix)}${fieldHTML({ name: 'invoice_terms_days', label: 'Payment terms (days)', type: 'number' }, s.invoice_terms_days)}
+        ${fieldHTML({ name: 'invoice_prefix', label: 'Invoice number prefix' }, s.invoice_prefix)}${fieldHTML({ name: 'invoice_start_number', label: 'Next invoices start from number', type: 'number' }, s.invoice_start_number)}
+        ${fieldHTML({ name: 'invoice_terms_days', label: 'Payment terms (days, 0 = due upon receipt)', type: 'number' }, s.invoice_terms_days)}
+        ${fieldHTML({ name: 'invoice_terms', label: 'Invoice terms & conditions — one per line ({hst_number} inserts your HST #)', type: 'textarea', full: true }, s.invoice_terms)}
         ${fieldHTML({ name: 'quote_prefix', label: 'Quote number prefix' }, s.quote_prefix)}${fieldHTML({ name: 'quote_valid_days', label: 'Quotes valid for (days)', type: 'number' }, s.quote_valid_days)}
         ${fieldHTML({ name: 'quote_deposit_percent', label: 'Default deposit on quotes (%)', type: 'number' }, s.quote_deposit_percent)}
         ${fieldHTML({ name: 'quote_terms', label: 'Default quote terms & conditions', type: 'textarea', full: true }, s.quote_terms)}

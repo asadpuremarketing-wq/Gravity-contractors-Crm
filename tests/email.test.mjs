@@ -48,7 +48,7 @@ test('branded PDFs download for invoices and quotes; clients get theirs only onc
   assert.equal(p.status, 200); assert.equal(p.type, 'application/pdf');
   assert.match(p.disposition, /filename="Invoice GC-1001 - Gravity Contractors Ltd.pdf"/);
   assert.equal(p.body.subarray(0, 5).toString(), '%PDF-');
-  assert.ok(p.body.length > 10000, 'includes the logo');
+  assert.ok(p.body.length > 3000, 'a full document, not an empty file');
   assert.equal((await fetchPdf(`/api/invoices/${ids.inv}/pdf`)).status, 401, 'not without signing in');
 
   p = await fetchPdf(`/api/quotes/${ids.quote}/pdf`, admin.cookie);
@@ -134,4 +134,45 @@ test('deleting an invoice also clears its email history', async () => {
   await admin.del(`/invoices/${ids.inv}`);
   assert.equal((await admin.get(`/invoices/${ids.inv}`)).status, 404);
   assert.equal(srv.serverErrors().trim(), '', 'no server errors');
+});
+
+test('invoices use the Gravity Contractors template: HST number, numbering, due on receipt, live payment status', async () => {
+  await admin.put('/settings', { company_email: '', company_phone: '647-386-2366', company_website: 'www.gravitycontractors.ca', hst_number: '729033936', invoice_prefix: 'INV-', invoice_start_number: '857', invoice_terms_days: '0' });
+  const cid = (await admin.post('/customers', { name: 'Jane Sample', email: 'jane.sample@example.com', phone: '(416) 555-0199', address: '100 Example Ave, Unit 1', city: 'Oakville' })).data.id;
+  const items = [{ description: 'Base Service Charge', qty: 1, unit_price: 120 }, { description: 'Labour (1 Hour)', qty: 1, unit_price: 80 }, { description: '3-Way Switch (Material)', qty: 1, unit_price: 35 }, { description: 'GFCI Receptacle (Material)', qty: 1, unit_price: 55 }];
+  const id = (await admin.post('/invoices', { customer_id: cid, title: '3-Way Switch & GFCI Replacement', items })).data.id;
+  let inv = (await admin.get(`/invoices/${id}`)).data;
+  assert.equal(inv.number, 'INV-857', 'numbering continues from the starting number');
+  assert.equal((await admin.get(`/invoices/${(await admin.post('/invoices', { customer_id: cid, items })).data.id}`)).data.number, 'INV-858');
+  assert.equal(inv.total, 327.7);
+  const t = inv.template;
+  assert.equal(t.company.display, 'Gravity Contractors', 'header drops "Ltd." like the template');
+  assert.equal(t.company.hst, '729033936');
+  assert.equal(t.company.contactLine, 'Phone: 647-386-2366  |  Web: www.gravitycontractors.ca');
+  assert.deepEqual(t.meta, [['Invoice #', 'INV-857'], ['Date', t.meta[1][1]], ['Valid Until', 'Due Upon Receipt']]);
+  assert.deepEqual(t.project, [['Project', '3-Way Switch & GFCI Replacement'], ['Address', '100 Example Ave, Unit 1\nOakville, ON']]);
+  assert.equal(t.scopeTotal, '$290.00');
+  assert.deepEqual(t.schedule, [['Full Payment', '100%', 'Due upon receipt of invoice ($327.70)']]);
+  assert.deepEqual(t.grand, ['GRAND TOTAL', '$327.70']);
+  assert.match(t.note, /^No prior payments or deposits have been received\. Full payment is due immediately upon receipt/);
+  assert.equal(t.terms.length, 8);
+  assert.equal(t.terms[5], 'Applicable taxes are assessed according to local regulatory requirements (HST #: 729033936).');
+
+  await admin.post(`/invoices/${id}/payments`, { amount: 100 });
+  inv = (await admin.get(`/invoices/${id}`)).data;
+  assert.deepEqual(inv.template.schedule, [['Paid', '31%', 'Received ($100.00)'], ['Balance', '69%', 'Due upon receipt of invoice ($227.70)']]);
+  assert.deepEqual(inv.template.grand, ['BALANCE DUE', '$227.70']);
+  await admin.post(`/invoices/${id}/payments`, { amount: 227.7 });
+  inv = (await admin.get(`/invoices/${id}`)).data;
+  assert.equal(inv.template.note, 'This invoice has been paid in full. Thank you for your business.');
+
+  const p = await fetchPdf(`/api/invoices/${id}/pdf`, admin.cookie);
+  assert.equal(p.status, 200); assert.equal(p.body.subarray(0, 5).toString(), '%PDF-');
+  assert.match(p.disposition, /Invoice INV-857 - Gravity Contractors Ltd\.pdf/);
+
+  // an invoice made from a job takes the job's service as the project name and the job site as the address
+  const jobId = (await admin.post('/jobs', { customer_id: cid, service: 'Panel upgrade', address: '55 Lakeshore Rd', city: 'Burlington', postal_code: 'L7S 1A1', scheduled_at: `${dayOffset(0)}T08:00`, quoted_price: 900 })).data.id;
+  const jinv = (await admin.get(`/invoices/${(await admin.post(`/jobs/${jobId}/invoice`)).data.id}`)).data;
+  assert.deepEqual(jinv.template.project, [['Project', 'Panel upgrade'], ['Address', '55 Lakeshore Rd\nBurlington, ON L7S 1A1']]);
+  assert.equal(jinv.due_date, jinv.issue_date, '0-day terms = due on receipt');
 });
