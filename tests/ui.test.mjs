@@ -162,6 +162,23 @@ t('log an expense and check the dashboard money for today', async () => {
   for (const v of ['$2,938.00', '$120.00', '$2,818.00']) assert.ok(body.includes(v), `dashboard shows ${v} (collected / expenses / profit)`);
 });
 
+t('add a new customer from inside the New invoice form, then invoice them', async () => {
+  await go('/#/invoices');
+  await run(`click('#iadd')`);
+  await waitFor(`return !!$('[data-newcust]')`, 'invoice form with add-customer link');
+  await run(`click('[data-newcust]')`);
+  await waitFor(`return $$('.modal').length === 2 && !!$$('.modal')[1].querySelector('#f_name')`, 'customer form on top of the invoice');
+  await run(`const f=$$('.modal')[1]; fill(f.querySelector('#f_name'),'Walk-in Customer'); fill(f.querySelector('#f_city'),'Hamilton'); fill(f.querySelector('#f_postal_code'),'l8p4r5'); f.querySelector('#f_postal_code').dispatchEvent(new Event('change',{bubbles:true})); click(f.querySelector('[data-submit]'))`);
+  await waitFor(`return $$('.modal').length === 1`, 'back on the invoice form');
+  const chosen = await run(`const s=$('[name=customer_id]'); return s.options[s.selectedIndex].textContent`);
+  assert.equal(chosen, 'Walk-in Customer — Hamilton', 'the new customer is selected automatically');
+  await run(`fill('[name=title]','Service call'); fill('#items [data-k=description]','Service call'); fill('#items [data-k=unit_price]','100'); click('[data-save]')`);
+  await waitFor(`return location.hash.startsWith('#/invoices/') && text('.iv').includes('Walk-in Customer')`, 'invoice created for the new customer');
+  assert.ok((await run(`return text('.iv')`)).includes('$113.00'));
+  await go('/#/customers');
+  assert.ok((await run(`return text('#clist')`)).includes('L8P 4R5'), 'customer saved, postal code tidied');
+});
+
 t('every page opens without errors and the calendar shows the job', async () => {
   for (const r of ['customers', 'leads', 'quotes', 'jobs', 'calendar', 'invoices', 'expenses', 'marketing', 'reports', 'settings']) {
     await go('/#/' + r);

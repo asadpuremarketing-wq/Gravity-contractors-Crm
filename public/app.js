@@ -626,7 +626,7 @@ async function invoiceEditor(values = {}, after) {
   const m = modal({
     title: editing ? `Edit invoice ${v.number}` : 'New invoice', wide: true,
     body: `<div class="form-error" hidden></div><div class="form-grid">
-      ${fieldHTML({ name: 'customer_id', label: 'Customer', type: 'select', required: true, full: true, blank: 'Select a customer…', options: state.lookups.customers.map(c => [c.id, c.name]) }, v.customer_id)}
+      ${fieldHTML({ name: 'customer_id', label: 'Customer', type: 'select', required: true, full: true, blank: 'Select a customer…', options: state.lookups.customers.map(c => [c.id, c.name + (c.city ? ` — ${c.city}` : '')]), extra: `<div style="margin-top:6px"><a href="#" data-newcust>+ Add a new customer</a></div>` }, v.customer_id)}
       ${fieldHTML({ name: 'title', label: 'Project name (shown on the invoice)', full: true, placeholder: 'e.g. 3-Way Switch & GFCI Replacement' }, v.title)}
       ${fieldHTML({ name: 'issue_date', label: 'Invoice date', type: 'date', required: true }, v.issue_date)}
       ${fieldHTML({ name: 'due_date', label: 'Due date (same as invoice date = Due Upon Receipt)', type: 'date' }, v.due_date)}
@@ -652,6 +652,13 @@ async function invoiceEditor(values = {}, after) {
   el.addEventListener('input', recalc);
   tb.addEventListener('click', e => { if (e.target.closest('.del')) { e.target.closest('tr').remove(); recalc(); } });
   $('#additem', el).onclick = () => { tb.insertAdjacentHTML('beforeend', row({ description: '', qty: 1, unit_price: '' })); recalc(); };
+  // add a customer without leaving the invoice; they're selected as soon as they're saved
+  $('[data-newcust]', el).onclick = e => {
+    e.preventDefault();
+    customerForm({}, id => {
+      $('[name=customer_id]', el).innerHTML = opts(state.lookups.customers.map(c => [c.id, c.name + (c.city ? ` — ${c.city}` : '')]), id, 'Select a customer…');
+    });
+  };
   $('[data-cancel]', el).onclick = m.close;
   recalc();
   $('[data-save]', el).onclick = async () => {
